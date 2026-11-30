@@ -33,8 +33,11 @@ tasks:
       - '[ ! -f frontend/package.json ] || (cd frontend && npx prettier --write .)'
 
   check-secrets:
-    desc: Scan the working tree and staged changes for keys and tokens
+    desc: Scan history, staged and unstaged changes with gitleaks, then the project's own patterns (never prints values)
     cmds:
+      - gitleaks git --redact --no-banner .
+      - gitleaks git --pre-commit --redact --no-banner .
+      - gitleaks git --pre-commit --staged --redact --no-banner .
       - ./scripts/check-secrets.sh
 
   check-licences:

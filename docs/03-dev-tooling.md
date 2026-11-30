@@ -17,7 +17,7 @@ Use [Task](https://taskfile.dev) (go-task) with a single `Taskfile.yml` at the r
 | `test` | Run all tests | Synthetic fixtures only; no network |
 | `lint` | `golangci-lint`, `go vet`, and the custom rule that no package outside `transport` makes outbound calls | |
 | `format` | Auto-format Go and TypeScript | |
-| `check-secrets` | Scan the working tree and staged changes for keys and tokens | Fails on any finding |
+| `check-secrets` | Run [gitleaks](https://github.com/gitleaks/gitleaks) over the full git history and uncommitted changes, then the project's own key patterns | Fails on any finding; never prints values. CI also runs gitleaks on every push in a separate Secret scan workflow |
 | `check-licences` | List dependency licences and fail on any not compatible with Apache-2.0 | |
 | `check-data` | Fail if scan data, databases, logs, reports or captures are tracked by git | |
 | `check-scope` | Static check that the scope chokepoint is intact: no outbound network import outside `transport` | Core safety invariant |
