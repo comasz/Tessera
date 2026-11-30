@@ -1,6 +1,6 @@
 # Scanner specification
 
-> Part of Warrant, licensed under Apache-2.0. Assessment only. [AUTHORIZATION.md](../AUTHORIZATION.md) overrides this document.
+> Part of Tessera, licensed under Apache-2.0. Assessment only. [AUTHORIZATION.md](../AUTHORIZATION.md) overrides this document.
 
 ## Purpose and scope
 

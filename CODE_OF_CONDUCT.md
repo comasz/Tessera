@@ -1,6 +1,6 @@
 # Code of Conduct
 
-Warrant welcomes anyone who wants to build careful, honest tools for defending their own infrastructure.
+Tessera welcomes anyone who wants to build careful, honest tools for defending their own infrastructure.
 
 ## Expected
 

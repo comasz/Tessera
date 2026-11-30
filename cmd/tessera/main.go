@@ -1,4 +1,4 @@
-// Command warrant is the Warrant platform binary.
+// Command tessera is the Tessera platform binary.
 package main
 
 import (

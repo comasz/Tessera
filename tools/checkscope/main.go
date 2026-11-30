@@ -2,7 +2,7 @@
 // no package other than internal/transport may import packages that can make
 // outbound network calls, or use their outbound entry points.
 //
-// Server-side packages (internal/api and cmd/warrant) may import net/http to
+// Server-side packages (internal/api and cmd/tessera) may import net/http to
 // listen and serve, but they may not use any outbound identifier from it.
 package main
 
@@ -22,7 +22,7 @@ import (
 const transportDir = "internal/transport"
 
 // serverDirs may import net/http and net for serving only.
-var serverDirs = []string{"internal/api", "cmd/warrant"}
+var serverDirs = []string{"internal/api", "cmd/tessera"}
 
 // alwaysBanned imports are outbound-capable and only allowed in transport.
 var alwaysBanned = map[string]bool{
