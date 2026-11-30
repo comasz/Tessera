@@ -1,0 +1,53 @@
+version: "3"
+
+tasks:
+  setup:
+    desc: Install Go and frontend dependencies, create .env from .env.example if missing
+    cmds:
+      - go mod download
+      - '[ -f .env ] || { [ ! -f .env.example ] || cp .env.example .env; }'
+      - '[ ! -f frontend/package.json ] || (cd frontend && npm ci)'
+
+  build:
+    desc: Build the frontend and embed it, then build the Go binary
+    cmds:
+      - '[ ! -f frontend/package.json ] || (cd frontend && npm ci && npm run build)'
+      - go build -o bin/warrant ./cmd/warrant
+
+  test:
+    desc: Run all tests (synthetic fixtures only, no network)
+    cmds:
+      - go test -race -count=1 ./...
+
+  lint:
+    desc: golangci-lint, go vet and the outbound-network rule
+    cmds:
+      - go vet ./...
+      - golangci-lint run ./...
+      - task: check-scope
+
+  format:
+    desc: Auto-format Go and TypeScript
+    cmds:
+      - gofmt -w cmd internal tools
+      - '[ ! -f frontend/package.json ] || (cd frontend && npx prettier --write .)'
+
+  check-secrets:
+    desc: Scan the working tree and staged changes for keys and tokens
+    cmds:
+      - ./scripts/check-secrets.sh
+
+  check-licences:
+    desc: List dependency licences and fail on any not compatible with Apache-2.0
+    cmds:
+      - ./scripts/check-licences.sh
+
+  check-data:
+    desc: Fail if scan data, databases, logs, reports or captures are tracked by git
+    cmds:
+      - ./scripts/check-data.sh
+
+  check-scope:
+    desc: Fail if any package outside internal/transport makes outbound network calls
+    cmds:
+      - go run ./tools/checkscope
