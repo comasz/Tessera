@@ -1,6 +1,6 @@
 # Dev tooling
 
-> Part of Warrant, licensed under Apache-2.0.
+> Part of Tessera, licensed under Apache-2.0.
 
 One task runner holds every command a developer needs, so nobody has to remember ad hoc shell commands, and nothing in the toolchain can contact a real target.
 

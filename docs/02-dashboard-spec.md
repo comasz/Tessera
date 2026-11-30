@@ -1,6 +1,6 @@
 # Dashboard specification
 
-> Part of Warrant, licensed under Apache-2.0. The dashboard reads results; it never scans. [AUTHORIZATION.md](../AUTHORIZATION.md) overrides this document.
+> Part of Tessera, licensed under Apache-2.0. The dashboard reads results; it never scans. [AUTHORIZATION.md](../AUTHORIZATION.md) overrides this document.
 
 ## Purpose
 
@@ -25,7 +25,7 @@ A single operator assessing their own authorized infrastructure. Single-user log
 - A severity scale with consistent colour, accessible in both themes (see the dataviz guidance when charts are added).
 - Every jargon term has a hover or tap definition.
 - Stale data is greyed and labelled.
-- Every screen carries a short note that Warrant assesses posture and does not exploit.
+- Every screen carries a short note that Tessera assesses posture and does not exploit.
 
 ## Tech stack and build phases
 

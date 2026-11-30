@@ -1,6 +1,6 @@
 # Development guide
 
-How Warrant is built, and the rules every change must follow. Read it before writing code or opening a pull request.
+How Tessera is built, and the rules every change must follow. Read it before writing code or opening a pull request.
 
 ## Read first, in this order
 
@@ -29,7 +29,7 @@ Build in this order. Each phase ends with passing tests and a short summary of w
 These restate [AUTHORIZATION.md](../AUTHORIZATION.md) for people writing code. The authorization doc wins if they ever differ.
 
 - **The scope chokepoint is sacred.** Every outbound request passes through the enforced transport, which checks an active warrant first. No scanner opens its own socket or calls an HTTP client directly. A change that lets a request skip the check is never acceptable, whatever it enables.
-- **No exploitation code.** No payloads, no access attempts, no destructive, denial-of-service or brute-force behaviour, ever. Warrant assesses posture only.
+- **No exploitation code.** No payloads, no access attempts, no destructive, denial-of-service or brute-force behaviour, ever. Tessera assesses posture only.
 - **No autonomous escalation.** Code and AI never widen scope, raise a tier or approve an intrusive run. Only the operator does, by hand.
 - **No secrets in the repo.** Keys and tokens come only from environment variables or a secrets store. Never printed, logged or committed. Never commit `.env`.
 - **No scan data in the repo.** No discovered hosts, findings, captures, reports, databases or logs. Tests use small hand-written synthetic fixtures.

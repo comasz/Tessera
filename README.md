@@ -1,6 +1,8 @@
-# Warrant
+# Tessera
 
-An authorization-first security assessment platform for your own infrastructure. Warrant maps your external attack surface, checks the security posture of what it finds, and shows the results on one dashboard. It never touches an asset you have not recorded authorization for, and it never exploits.
+An authorization-first security assessment platform for your own infrastructure. Tessera maps your external attack surface, checks the security posture of what it finds, and shows the results on one dashboard. It never touches an asset you have not recorded authorization for, and it never exploits.
+
+The name comes from the Roman *tessera*, a small token a guest carried to prove they had been granted entry. In Tessera, that token is a **warrant**: no warrant, no contact.
 
 **This is a tool for assessing systems you own or are explicitly authorized to test.** See [AUTHORIZATION.md](AUTHORIZATION.md) before you scan anything.
 
@@ -10,11 +12,11 @@ Early development. The foundations and the authorization engine are being built 
 
 ## Why another scanner
 
-Most self-hosted assessment tools treat scope as a suggestion and authorization as a line in a README. The scanner can reach any host it can route to, and nothing records who said it was allowed. Warrant inverts that:
+Most self-hosted assessment tools treat scope as a suggestion and authorization as a line in a README. The scanner can reach any host it can route to, and nothing records who said it was allowed. Tessera inverts that:
 
 - **Nothing runs without a warrant.** Every target is covered by an authorization record that names who approved it, which assets are in scope, how intrusive checks may be, and for how long. The scanner refuses to send a single packet to a host no active warrant covers.
 - **Scope is enforced in code, not documented in prose.** Out-of-scope hosts are blocked at the point a request is made, not filtered out of a report afterwards.
-- **It assesses, it does not attack.** Warrant finds and explains weaknesses. It has no autonomous exploitation, no payloads, and no way to place a destructive request.
+- **It assesses, it does not attack.** Tessera finds and explains weaknesses. It has no autonomous exploitation, no payloads, and no way to place a destructive request.
 - **Every action is evidence.** Each check writes an append-only audit record tied to its warrant, so you can prove exactly what was done, to what, and under whose authority.
 
 ## What it does

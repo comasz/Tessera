@@ -12,7 +12,7 @@ tasks:
     desc: Build the frontend and embed it, then build the Go binary
     cmds:
       - '[ ! -f frontend/package.json ] || (cd frontend && npm ci && npm run build)'
-      - go build -o bin/warrant ./cmd/warrant
+      - go build -o bin/tessera ./cmd/tessera
 
   test:
     desc: Run all tests (synthetic fixtures only, no network)
