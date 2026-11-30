@@ -1,0 +1,34 @@
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Build output
+/warrant
+/dist/
+/bin/
+frontend/.next/
+frontend/out/
+frontend/node_modules/
+node_modules/
+
+# Go
+*.test
+*.out
+coverage.*
+
+# Scan data, databases, logs, reports, captures (never committed)
+data/
+reports/
+captures/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# OS and editor
+.DS_Store
+.idea/
+.vscode/

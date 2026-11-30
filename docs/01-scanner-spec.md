@@ -1,0 +1,72 @@
+# Scanner specification
+
+> Part of Warrant, licensed under Apache-2.0. Assessment only. [AUTHORIZATION.md](../AUTHORIZATION.md) overrides this document.
+
+## Purpose and scope
+
+The scanner discovers an operator's external attack surface and checks the security posture of what it finds, for assets a warrant covers. It is non-destructive and never exploits. It is the back end; the dashboard in [02-dashboard-spec.md](02-dashboard-spec.md) reads what it stores.
+
+## The authorization engine
+
+The engine is built before anything that touches a network. It owns four things.
+
+**Warrant store.** Warrants as described in [AUTHORIZATION.md](../AUTHORIZATION.md): scope (domains, hosts, IPs, CIDRs), authority, permitted intensity tier, time window, and a recorded attestation. Warrants are created and edited only by the operator. The store answers one question for the rest of the system: *is host H in an active warrant right now, and at what tier?*
+
+**Scope resolver.** Turns a warrant's scope into a decision for a concrete host or IP. Handles hostnames, wildcard domains, IPv4 and IPv6, and CIDR ranges. A host matches only if it falls inside the declared scope. DNS results are re-checked: if a hostname in scope resolves to an IP, that IP is contacted only if the IP is also permitted, so a scan cannot be redirected out of scope by a hostile DNS answer.
+
+**Tier gate.** Every check declares its tier (passive, active-safe, intrusive). A check runs only if its tier is at or below the warrant's permitted intensity, and intrusive additionally needs a per-run operator approval.
+
+**Audit log.** Append-only. One record per outbound request and per check, each carrying the warrant id, the target, the tier, the time, and the outcome. Records are never edited or deleted.
+
+## The enforced transport
+
+A single network layer that every scanner must use. It is the only code allowed to open a socket or make an HTTP request.
+
+- Before any request it asks the scope resolver about the destination. Out of scope or no active warrant: the request is refused and the refusal is logged. In scope: it proceeds.
+- It rate-limits per host and globally, from settings, so a target is never flooded.
+- It sets honest, non-identifying client identification where a protocol asks for it.
+- It writes an audit record for every request.
+- Scanners receive this layer as a dependency. They cannot construct their own HTTP client or dialer. A linter rule and tests enforce that no package outside `transport` imports `net/http` or `net` for outbound use.
+
+## Discovery and enumeration
+
+**Passive discovery (tier: passive).** No packets to the target.
+- Certificate transparency logs for subdomains of in-scope domains.
+- Passive DNS and public records.
+- Results are candidate assets, added to the surface but marked unverified until an active-safe check confirms them.
+
+**Active-safe enumeration (tier: active-safe).** Through the enforced transport only.
+- Resolve in-scope hostnames and confirm which are live.
+- Detect services and read banners on common ports, without aggressive port sweeps.
+- TLS handshakes to read the certificate and negotiated parameters.
+- HTTP(S) requests for status, headers and server identification, fetching only normal resources.
+
+## Posture checks
+
+Each check declares its tier, reads only what the enforced transport returned, and produces findings.
+
+- **TLS and certificates.** Protocol versions offered, weak cipher suites, certificate expiry and chain problems, hostname mismatches, and **post-quantum key-exchange readiness** (whether the endpoint offers a post-quantum or hybrid key exchange, flagged against the migration deadlines).
+- **HTTP security headers.** Missing or weak HSTS, CSP, and related headers.
+- **Exposed services.** Services and admin interfaces that are reachable and should not be, by policy from settings.
+- **Known vulnerabilities.** Match software and versions seen in banners against a vulnerability feed. Report as "possible, based on version" with the evidence; never confirm by exploiting.
+
+## Settings
+
+Every rate limit, timeout, port list, tier default and threshold lives in one settings file with documented defaults. Secrets (vulnerability-feed and AI keys) come only from the environment.
+
+## Build phases
+
+See the build order in [development.md](development.md). The authorization engine and enforced transport come before any collector, and every collector is written against the enforced transport from its first line.
+
+## Acceptance checklist
+
+- [ ] A request to a host no active warrant covers is refused before any packet is sent, and the refusal is in the audit log.
+- [ ] An expired or not-yet-started warrant blocks every check against its scope.
+- [ ] A hostname in scope that resolves to an out-of-scope IP is not contacted.
+- [ ] An active-safe warrant never runs an intrusive check; an intrusive check needs both the tier and a per-run approval.
+- [ ] No package outside `transport` makes an outbound network call, proven by test and lint.
+- [ ] Every check declares its tier, and the tier gate is honoured.
+- [ ] Every outbound request and every check writes exactly one audit record with its warrant id.
+- [ ] A known-vulnerability finding is reported from version evidence only, with no request that could affect the target.
+- [ ] Post-quantum readiness is reported for every TLS endpoint checked.
+- [ ] No secret, real domain, real IP or scan result appears anywhere in the repository.
