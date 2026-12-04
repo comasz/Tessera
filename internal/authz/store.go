@@ -139,7 +139,7 @@ type FileStore struct {
 // the rules is refused rather than trusted.
 func OpenFileStore(path string, lim Limits) (*FileStore, error) {
 	ms := NewMemoryStore(lim)
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // operator-configured store path
 	switch {
 	case err == nil:
 		var ws []Warrant
@@ -176,17 +176,17 @@ func writeWarrants(path string, m map[string]Warrant) error {
 	if err != nil {
 		return fmt.Errorf("saving warrant store: %w", err)
 	}
-	defer os.Remove(tmp.Name())
+	defer func() { _ = os.Remove(tmp.Name()) }()
 	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return err
 	}
 	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return fmt.Errorf("saving warrant store: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
