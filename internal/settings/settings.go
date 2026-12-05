@@ -1,0 +1,238 @@
+// Package settings loads the single settings file. Every rate limit, timeout,
+// port list, tier default and threshold lives here with a documented default.
+// Secrets never live in the file; they are read from the environment.
+package settings
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"time"
+
+	"github.com/comasz/tessera/internal/authz"
+)
+
+// Duration is a time.Duration that is written as a string such as "10s".
+type Duration time.Duration
+
+// D returns the value as a time.Duration.
+func (d Duration) D() time.Duration { return time.Duration(d) }
+
+// MarshalText implements encoding.TextMarshaler.
+func (d Duration) MarshalText() ([]byte, error) {
+	return []byte(time.Duration(d).String()), nil
+}
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (d *Duration) UnmarshalText(b []byte) error {
+	v, err := time.ParseDuration(string(b))
+	if err != nil {
+		return fmt.Errorf("%q is not a duration: use a value such as \"10s\" or \"2m\"", b)
+	}
+	*d = Duration(v)
+	return nil
+}
+
+// Settings is the full settings file.
+type Settings struct {
+	// Scope bounds how broad a warrant scope entry may be.
+	Scope ScopeSettings `json:"scope"`
+	// RateLimit throttles outbound requests so a target is never flooded.
+	RateLimit RateLimitSettings `json:"rate_limit"`
+	// Timeouts bound every outbound operation.
+	Timeouts TimeoutSettings `json:"timeouts"`
+	// Checks holds check defaults and thresholds.
+	Checks CheckSettings `json:"checks"`
+}
+
+// ScopeSettings are the scope-breadth limits.
+type ScopeSettings struct {
+	// MinIPv4Prefix is the shortest IPv4 CIDR prefix allowed (default 8).
+	MinIPv4Prefix int `json:"min_ipv4_prefix"`
+	// MinIPv6Prefix is the shortest IPv6 CIDR prefix allowed (default 32).
+	MinIPv6Prefix int `json:"min_ipv6_prefix"`
+}
+
+// RateLimitSettings are request-rate ceilings.
+type RateLimitSettings struct {
+	// GlobalPerSecond is the most requests per second across all targets (default 20).
+	GlobalPerSecond float64 `json:"global_per_second"`
+	// PerHostPerSecond is the most requests per second to one host (default 2).
+	PerHostPerSecond float64 `json:"per_host_per_second"`
+	// Burst is the short-term burst allowed above the per-host rate (default 2).
+	Burst int `json:"burst"`
+}
+
+// TimeoutSettings bound outbound operations.
+type TimeoutSettings struct {
+	// Dial is the connection timeout (default 5s).
+	Dial Duration `json:"dial"`
+	// TLSHandshake is the TLS handshake timeout (default 5s).
+	TLSHandshake Duration `json:"tls_handshake"`
+	// Request is the whole-request timeout (default 15s).
+	Request Duration `json:"request"`
+}
+
+// CheckSettings are check defaults and thresholds.
+type CheckSettings struct {
+	// DefaultTier is the tier a new run starts at (default "passive").
+	// "intrusive" is not accepted here: it needs a warrant and a per-run approval.
+	DefaultTier string `json:"default_tier"`
+	// Ports are the common ports probed by active-safe enumeration.
+	Ports []int `json:"ports"`
+	// CertExpiryWarnDays flags certificates expiring within this many days (default 30).
+	CertExpiryWarnDays int `json:"cert_expiry_warn_days"`
+	// ExposedPorts are ports that should not be reachable from outside.
+	ExposedPorts []int `json:"exposed_ports"`
+}
+
+// Default returns the documented defaults.
+func Default() Settings {
+	lim := authz.DefaultLimits()
+	return Settings{
+		Scope: ScopeSettings{MinIPv4Prefix: lim.MinIPv4Prefix, MinIPv6Prefix: lim.MinIPv6Prefix},
+		RateLimit: RateLimitSettings{
+			GlobalPerSecond:  20,
+			PerHostPerSecond: 2,
+			Burst:            2,
+		},
+		Timeouts: TimeoutSettings{
+			Dial:         Duration(5 * time.Second),
+			TLSHandshake: Duration(5 * time.Second),
+			Request:      Duration(15 * time.Second),
+		},
+		Checks: CheckSettings{
+			DefaultTier:        authz.TierPassive.String(),
+			Ports:              []int{21, 22, 25, 80, 443, 465, 587, 993, 995, 8080, 8443},
+			CertExpiryWarnDays: 30,
+			ExposedPorts:       []int{21, 23, 445, 3306, 3389, 5432, 6379, 9200, 27017},
+		},
+	}
+}
+
+// Parse reads settings from r. Fields that are absent keep their defaults,
+// unknown fields are refused so a typo cannot silently fall back to a default,
+// and the result is validated.
+func Parse(r io.Reader) (Settings, error) {
+	s := Default()
+	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&s); err != nil {
+		if errors.Is(err, io.EOF) {
+			return s, s.Validate()
+		}
+		return Settings{}, fmt.Errorf("settings file is not valid: %w", err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return Settings{}, errors.New("settings file is not valid: unexpected content after the settings object")
+	}
+	if err := s.Validate(); err != nil {
+		return Settings{}, err
+	}
+	return s, nil
+}
+
+// Load reads the settings file at path. An empty path returns the defaults.
+func Load(path string) (Settings, error) {
+	if path == "" {
+		return Default(), nil
+	}
+	b, err := os.ReadFile(path) //nolint:gosec // operator-supplied settings path
+	if err != nil {
+		return Settings{}, fmt.Errorf("cannot read settings file: %w", err)
+	}
+	return Parse(bytes.NewReader(b))
+}
+
+// Validate checks that every value is usable and safe.
+func (s Settings) Validate() error {
+	if s.Scope.MinIPv4Prefix < 1 || s.Scope.MinIPv4Prefix > 32 {
+		return errors.New("scope.min_ipv4_prefix must be between 1 and 32")
+	}
+	if s.Scope.MinIPv6Prefix < 1 || s.Scope.MinIPv6Prefix > 128 {
+		return errors.New("scope.min_ipv6_prefix must be between 1 and 128")
+	}
+	rl := s.RateLimit
+	switch {
+	case rl.GlobalPerSecond <= 0:
+		return errors.New("rate_limit.global_per_second must be greater than 0")
+	case rl.PerHostPerSecond <= 0:
+		return errors.New("rate_limit.per_host_per_second must be greater than 0")
+	case rl.PerHostPerSecond > rl.GlobalPerSecond:
+		return errors.New("rate_limit.per_host_per_second cannot exceed rate_limit.global_per_second")
+	case rl.Burst < 1:
+		return errors.New("rate_limit.burst must be at least 1")
+	}
+	for name, d := range map[string]Duration{
+		"timeouts.dial": s.Timeouts.Dial, "timeouts.tls_handshake": s.Timeouts.TLSHandshake,
+		"timeouts.request": s.Timeouts.Request,
+	} {
+		if d <= 0 {
+			return fmt.Errorf("%s must be greater than 0", name)
+		}
+	}
+	t, err := authz.ParseTier(s.Checks.DefaultTier)
+	if err != nil {
+		return fmt.Errorf("checks.default_tier: %w", err)
+	}
+	if t >= authz.TierIntrusive {
+		return errors.New("checks.default_tier cannot be intrusive: intrusive checks need a warrant that permits them and a per-run approval")
+	}
+	if s.Checks.CertExpiryWarnDays < 1 {
+		return errors.New("checks.cert_expiry_warn_days must be at least 1")
+	}
+	if err := checkPorts("checks.ports", s.Checks.Ports); err != nil {
+		return err
+	}
+	return checkPorts("checks.exposed_ports", s.Checks.ExposedPorts)
+}
+
+func checkPorts(name string, ports []int) error {
+	seen := map[int]bool{}
+	for _, p := range ports {
+		if p < 1 || p > 65535 {
+			return fmt.Errorf("%s: %d is not a valid port (1-65535)", name, p)
+		}
+		if seen[p] {
+			return fmt.Errorf("%s: port %d is listed twice", name, p)
+		}
+		seen[p] = true
+	}
+	return nil
+}
+
+// AuthzLimits returns the scope limits for authz.
+func (s Settings) AuthzLimits() authz.Limits {
+	return authz.Limits{MinIPv4Prefix: s.Scope.MinIPv4Prefix, MinIPv6Prefix: s.Scope.MinIPv6Prefix}
+}
+
+// DefaultTier returns the validated default tier.
+func (s Settings) DefaultTier() (authz.Tier, error) { return authz.ParseTier(s.Checks.DefaultTier) }
+
+// Secrets are read only from the environment, never from the settings file.
+type Secrets struct {
+	VulnFeedKey string
+	AIKey       string
+}
+
+// SecretsFromEnv reads secrets using getenv (os.Getenv in production).
+func SecretsFromEnv(getenv func(string) string) Secrets {
+	return Secrets{
+		VulnFeedKey: getenv("TESSERA_VULN_FEED_KEY"),
+		AIKey:       getenv("TESSERA_AI_KEY"),
+	}
+}
+
+// String hides secret values so a Secrets value is safe to log.
+func (s Secrets) String() string {
+	mask := func(v string) string {
+		if v == "" {
+			return "unset"
+		}
+		return "set"
+	}
+	return fmt.Sprintf("vuln_feed_key=%s ai_key=%s", mask(s.VulnFeedKey), mask(s.AIKey))
+}
