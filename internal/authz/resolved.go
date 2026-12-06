@@ -1,9 +1,14 @@
 package authz
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 )
+
+// ErrAddressNotPermitted is wrapped by every refusal of a resolved address: the
+// answer was empty, or it held an address the warrant does not permit.
+var ErrAddressNotPermitted = errors.New("the resolved addresses are not permitted by the warrant")
 
 // cgnat is the shared address space (RFC 6598), which is not publicly routable
 // but is not covered by netip.Addr.IsPrivate.
@@ -34,13 +39,13 @@ func publicAddr(a netip.Addr) bool {
 // redirects and rebinding.
 func (s *Scope) CheckResolved(host string, addrs []netip.Addr) error {
 	if len(addrs) == 0 {
-		return fmt.Errorf("%s resolved to no addresses", host)
+		return fmt.Errorf("%s resolved to no addresses: %w", host, ErrAddressNotPermitted)
 	}
 	for _, a := range addrs {
 		if s.containsAddr(a) || (a.Zone() == "" && publicAddr(a) && s.Contains(host)) {
 			continue
 		}
-		return fmt.Errorf("%s resolved to %s, which the warrant does not permit", host, a)
+		return fmt.Errorf("%s resolved to %s: %w", host, a, ErrAddressNotPermitted)
 	}
 	return nil
 }

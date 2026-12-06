@@ -1,6 +1,7 @@
 package authz
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 )
@@ -43,6 +44,9 @@ func TestCheckResolved(t *testing.T) {
 			err := sc.CheckResolved(tc.host, addrs(t, tc.addrs...))
 			if (err == nil) != tc.ok {
 				t.Fatalf("ok=%v, err=%v", tc.ok, err)
+			}
+			if err != nil && !errors.Is(err, ErrAddressNotPermitted) {
+				t.Fatalf("a refusal must wrap ErrAddressNotPermitted, got %v", err)
 			}
 		})
 	}
