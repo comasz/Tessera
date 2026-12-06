@@ -44,6 +44,8 @@ type Settings struct {
 	RateLimit RateLimitSettings `json:"rate_limit"`
 	// Timeouts bound every outbound operation.
 	Timeouts TimeoutSettings `json:"timeouts"`
+	// HTTP shapes the enforced HTTP client.
+	HTTP HTTPSettings `json:"http"`
 	// Checks holds check defaults and thresholds.
 	Checks CheckSettings `json:"checks"`
 }
@@ -76,6 +78,22 @@ type TimeoutSettings struct {
 	Request Duration `json:"request"`
 }
 
+// HTTPSettings shape the enforced HTTP client. They bound what a remote server
+// can make the client do: follow, read or hold on to.
+type HTTPSettings struct {
+	// UserAgent identifies the client to servers (default "Tessera"). It names
+	// the product honestly and must not identify the operator.
+	UserAgent string `json:"user_agent"`
+	// MaxRedirects is how many redirects one request may follow (default 5).
+	// 0 follows none and returns the redirect response itself.
+	MaxRedirects int `json:"max_redirects"`
+	// MaxBodyBytes caps how much of a response body is read (default 1048576,
+	// which is 1 MiB). A longer body is cut and marked as truncated.
+	MaxBodyBytes int64 `json:"max_body_bytes"`
+	// MaxHeaderBytes caps the size of a response's headers (default 65536).
+	MaxHeaderBytes int64 `json:"max_header_bytes"`
+}
+
 // CheckSettings are check defaults and thresholds.
 type CheckSettings struct {
 	// DefaultTier is the tier a new run starts at (default "passive").
@@ -103,6 +121,12 @@ func Default() Settings {
 			Dial:         Duration(5 * time.Second),
 			TLSHandshake: Duration(5 * time.Second),
 			Request:      Duration(15 * time.Second),
+		},
+		HTTP: HTTPSettings{
+			UserAgent:      "Tessera",
+			MaxRedirects:   5,
+			MaxBodyBytes:   1 << 20,
+			MaxHeaderBytes: 1 << 16,
 		},
 		Checks: CheckSettings{
 			DefaultTier:        authz.TierPassive.String(),
@@ -174,6 +198,9 @@ func (s Settings) Validate() error {
 			return fmt.Errorf("%s must be greater than 0", name)
 		}
 	}
+	if err := s.HTTP.validate(); err != nil {
+		return err
+	}
 	t, err := authz.ParseTier(s.Checks.DefaultTier)
 	if err != nil {
 		return fmt.Errorf("checks.default_tier: %w", err)
@@ -188,6 +215,38 @@ func (s Settings) Validate() error {
 		return err
 	}
 	return checkPorts("checks.exposed_ports", s.Checks.ExposedPorts)
+}
+
+// Bounds for the HTTP settings. They keep a typo from turning a limit into "no
+// limit" or into something that cannot work.
+const (
+	maxUserAgentLen     = 200
+	maxRedirectsCeiling = 20
+	minBodyBytes        = 1 << 10
+	maxBodyBytesCeiling = 64 << 20
+	minHeaderBytes      = 1 << 10
+	maxHeaderCeiling    = 1 << 20
+)
+
+func (h HTTPSettings) validate() error {
+	if h.UserAgent == "" || len(h.UserAgent) > maxUserAgentLen {
+		return fmt.Errorf("http.user_agent must be between 1 and %d characters", maxUserAgentLen)
+	}
+	for i := 0; i < len(h.UserAgent); i++ {
+		if c := h.UserAgent[i]; c < 0x20 || c > 0x7e {
+			return errors.New("http.user_agent may only contain printable ASCII characters")
+		}
+	}
+	if h.MaxRedirects < 0 || h.MaxRedirects > maxRedirectsCeiling {
+		return fmt.Errorf("http.max_redirects must be between 0 and %d", maxRedirectsCeiling)
+	}
+	if h.MaxBodyBytes < minBodyBytes || h.MaxBodyBytes > maxBodyBytesCeiling {
+		return fmt.Errorf("http.max_body_bytes must be between %d and %d", minBodyBytes, maxBodyBytesCeiling)
+	}
+	if h.MaxHeaderBytes < minHeaderBytes || h.MaxHeaderBytes > maxHeaderCeiling {
+		return fmt.Errorf("http.max_header_bytes must be between %d and %d", minHeaderBytes, maxHeaderCeiling)
+	}
+	return nil
 }
 
 func checkPorts(name string, ports []int) error {

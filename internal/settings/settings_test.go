@@ -58,6 +58,20 @@ func TestParseRefusals(t *testing.T) {
 		"v6 prefix too long": `{"scope":{"min_ipv6_prefix":129}}`,
 		"zero expiry warn":   `{"checks":{"cert_expiry_warn_days":0}}`,
 		"not json":           `rate_limit: 1`,
+
+		"empty user agent":      `{"http":{"user_agent":""}}`,
+		"long user agent":       `{"http":{"user_agent":"` + strings.Repeat("a", 201) + `"}}`,
+		"user agent with CRLF":  `{"http":{"user_agent":"Tessera\r\nX-Injected: 1"}}`,
+		"user agent non-ASCII":  `{"http":{"user_agent":"Tessera\u00e9"}}`,
+		"negative redirects":    `{"http":{"max_redirects":-1}}`,
+		"too many redirects":    `{"http":{"max_redirects":21}}`,
+		"tiny body cap":         `{"http":{"max_body_bytes":10}}`,
+		"huge body cap":         `{"http":{"max_body_bytes":1073741824}}`,
+		"zero body cap":         `{"http":{"max_body_bytes":0}}`,
+		"tiny header cap":       `{"http":{"max_header_bytes":10}}`,
+		"huge header cap":       `{"http":{"max_header_bytes":104857600}}`,
+		"unknown http field":    `{"http":{"follow_everything":true}}`,
+		"redirects as a string": `{"http":{"max_redirects":"5"}}`,
 	}
 	for name, in := range cases {
 		if _, err := Parse(strings.NewReader(in)); err == nil {
@@ -94,5 +108,22 @@ func TestSecretsFromEnvAreMasked(t *testing.T) {
 	}
 	if out := s.String(); strings.Contains(out, "synthetic-value") || !strings.Contains(out, "ai_key=set") {
 		t.Fatalf("String leaks or misreports: %q", out)
+	}
+}
+
+func TestHTTPDefaultsAndPartialOverride(t *testing.T) {
+	d := Default().HTTP
+	if d.UserAgent != "Tessera" || d.MaxRedirects != 5 || d.MaxBodyBytes != 1<<20 || d.MaxHeaderBytes != 1<<16 {
+		t.Fatalf("documented defaults changed: %+v", d)
+	}
+	s, err := Parse(strings.NewReader(`{"http":{"max_redirects":0,"max_body_bytes":4096}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.HTTP.MaxRedirects != 0 || s.HTTP.MaxBodyBytes != 4096 {
+		t.Fatalf("override lost: %+v", s.HTTP)
+	}
+	if s.HTTP.UserAgent != "Tessera" || s.HTTP.MaxHeaderBytes != 1<<16 {
+		t.Fatalf("an override of one field reset the others: %+v", s.HTTP)
 	}
 }
