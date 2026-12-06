@@ -33,3 +33,9 @@ Scanner asks the enforced transport for a host
 ```
 
 Every box that touches a target sits behind the scope resolver. There is no path from a scanner to the network that does not pass through it.
+
+## Redirects and DNS answers
+
+The flow above runs for every request, including each redirect a server sends. A redirect to a host outside the warrant is refused and recorded like any other request, so a server in scope cannot lead the scanner out of it.
+
+A host name in scope is not enough on its own. After the name is resolved, every address in the answer is checked against the warrant, and the connection is made to a checked address rather than to the name. A hostile or changing DNS answer therefore cannot steer a request to loopback, private or other space the warrant does not cover. A refusal at this step is written to the audit log with the same warrant id.
