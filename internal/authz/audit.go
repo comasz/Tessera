@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Outcomes recorded for an action.
@@ -29,6 +30,37 @@ type Entry struct {
 	Tier      string `json:"tier,omitempty"`
 	Outcome   string `json:"outcome"`
 	Reason    string `json:"reason,omitempty"`
+	// Detail is extra evidence about the action, such as the method and URL of
+	// an HTTP request with its query removed. Records written before it existed
+	// have none and still verify.
+	Detail string `json:"detail,omitempty"`
+}
+
+// maxFieldBytes bounds every text field of an entry. Hosts and URLs can come
+// from a remote server (a redirect, a DNS answer); without a bound, a hostile
+// value could make a record too large to read back and verify.
+const maxFieldBytes = 512
+
+// clip shortens s to at most maxFieldBytes, cutting on a character boundary
+// and marking the cut.
+func clip(s string) string {
+	const mark = "…"
+	if len(s) <= maxFieldBytes {
+		return s
+	}
+	cut := maxFieldBytes - len(mark)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + mark
+}
+
+// clipped returns the entry with every text field bounded.
+func (e Entry) clipped() Entry {
+	e.WarrantID, e.RunID, e.Action = clip(e.WarrantID), clip(e.RunID), clip(e.Action)
+	e.Target, e.Tier, e.Outcome = clip(e.Target), clip(e.Tier), clip(e.Outcome)
+	e.Reason, e.Detail = clip(e.Reason), clip(e.Detail)
+	return e
 }
 
 // Record is an Entry sealed into the chain. Each record carries the hash of
@@ -177,12 +209,13 @@ func ResumeAuditLog(sink Sink, existing []Record) (*AuditLog, error) {
 	return l, nil
 }
 
-// Append seals and stores an entry. If the sink fails the chain does not
-// advance and the error is returned: callers must not proceed with the action.
+// Append seals and stores an entry, with its text fields bounded to
+// maxFieldBytes. If the sink fails the chain does not advance and the error is
+// returned: callers must not proceed with the action.
 func (l *AuditLog) Append(e Entry) (Record, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	rec := Record{Seq: l.seq + 1, Time: l.now().UTC(), Entry: e, PrevHash: l.prev}
+	rec := Record{Seq: l.seq + 1, Time: l.now().UTC(), Entry: e.clipped(), PrevHash: l.prev}
 	rec.Hash = rec.computeHash()
 	if err := l.sink.Write(rec); err != nil {
 		return Record{}, fmt.Errorf("writing audit record: %w", err)

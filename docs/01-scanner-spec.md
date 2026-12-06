@@ -25,7 +25,8 @@ A single network layer that every scanner must use. It is the only code allowed 
 - Before any request it asks the scope resolver about the destination. Out of scope or no active warrant: the request is refused and the refusal is logged. In scope: it proceeds.
 - It rate-limits per host and globally, from settings, so a target is never flooded.
 - It sets honest, non-identifying client identification where a protocol asks for it.
-- It writes an audit record for every request.
+- It writes an audit record for every request. Each redirect is a new request, decided and recorded on its own.
+- It checks the addresses a name resolves to and connects to a checked address, never to the name, so a changed or hostile DNS answer cannot steer a request out of scope.
 - Scanners receive this layer as a dependency. They cannot construct their own HTTP client or dialer. A linter rule and tests enforce that no package outside `transport` imports `net/http` or `net` for outbound use.
 
 ## Discovery and enumeration

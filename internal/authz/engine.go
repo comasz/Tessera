@@ -3,8 +3,13 @@ package authz
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"time"
 )
+
+// ActionDNSRecheck labels the audit record written when the addresses a host
+// resolved to are refused.
+const ActionDNSRecheck = "dns-recheck"
 
 // Request is one proposed action against a host.
 type Request struct {
@@ -17,6 +22,8 @@ type Request struct {
 	RunID  string
 	// Approval is the operator's intrusive approval for RunID, or nil.
 	Approval *Approval
+	// Detail is optional evidence for the audit log, such as the URL requested.
+	Detail string
 }
 
 // Engine decides requests against stored warrants and records every decision,
@@ -48,6 +55,7 @@ func (e *Engine) Decide(req Request, now time.Time) error {
 		Target:    req.Host,
 		Tier:      req.Tier.String(),
 		Outcome:   OutcomeAllowed,
+		Detail:    req.Detail,
 	}
 	if verdict != nil {
 		entry.Outcome = OutcomeRefused
@@ -57,6 +65,60 @@ func (e *Engine) Decide(req Request, now time.Time) error {
 		return fmt.Errorf("refused because the decision could not be recorded: %w", err)
 	}
 	return verdict
+}
+
+// CheckResolved re-checks the addresses a host in scope resolved to, before any
+// connection is made to them. A hostname in scope does not vouch for what its
+// DNS answer says: the host must still be in scope, and every address must be
+// inside the scope or publicly routable (see Scope.CheckResolved). It returns
+// nil only if the warrant is still active and the whole answer is permitted.
+//
+// Only a refusal is written to the audit log. The request itself was recorded
+// by Decide, so an allowed re-check adds nothing and each request keeps exactly
+// one record; a refusal is a separate event the operator needs to see. A
+// refusal that cannot be recorded is still a refusal.
+func (e *Engine) CheckResolved(req Request, addrs []netip.Addr, now time.Time) error {
+	verdict := e.evaluateResolved(req, addrs, now)
+	if verdict == nil {
+		return nil
+	}
+	_, err := e.audit.Append(Entry{
+		WarrantID: req.WarrantID,
+		RunID:     req.RunID,
+		Action:    ActionDNSRecheck,
+		Target:    req.Host,
+		Tier:      req.Tier.String(),
+		Outcome:   OutcomeRefused,
+		Reason:    verdict.Error(),
+		Detail:    req.Detail,
+	})
+	if err != nil {
+		return fmt.Errorf("%w (and the refusal could not be recorded: %w)", verdict, err)
+	}
+	return verdict
+}
+
+func (e *Engine) evaluateResolved(req Request, addrs []netip.Addr, now time.Time) error {
+	w, err := e.store.Get(req.WarrantID)
+	if err != nil {
+		return err
+	}
+	g, err := NewGate(w, e.lim)
+	if err != nil {
+		return fmt.Errorf("warrant %s: %w", req.WarrantID, err)
+	}
+	if !g.warrant.Active(now) {
+		return fmt.Errorf("warrant %s: %w", req.WarrantID, ErrNotActive)
+	}
+	// The caller has normally been through Decide already. Checking the host
+	// again here means the address check never depends on that having happened.
+	if !g.scope.Contains(req.Host) {
+		return fmt.Errorf("warrant %s: %w", req.WarrantID, ErrOutOfScope)
+	}
+	if err := g.scope.CheckResolved(req.Host, addrs); err != nil {
+		return fmt.Errorf("warrant %s: %w", req.WarrantID, err)
+	}
+	return nil
 }
 
 func (e *Engine) evaluate(req Request, now time.Time) error {
