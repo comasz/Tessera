@@ -1,0 +1,126 @@
+package transport
+
+import (
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"time"
+
+	"github.com/comasz/tessera/internal/authz"
+	"github.com/comasz/tessera/internal/settings"
+)
+
+// Errors a caller can test for with errors.Is.
+var (
+	// ErrRefused marks a request that was not made because the authorization
+	// engine refused it. The error also wraps the engine's own reason, such as
+	// authz.ErrOutOfScope, authz.ErrNotActive or authz.ErrAddressNotPermitted.
+	ErrRefused = errors.New("refused: nothing was sent to the target")
+
+	// ErrInvalidRequest marks a request the layer will not build or send
+	// whatever the warrant says, such as a POST or a URL with a password in it.
+	ErrInvalidRequest = errors.New("invalid request")
+
+	// ErrTooManyRedirects marks a request that kept being redirected past the
+	// limit in the settings.
+	ErrTooManyRedirects = errors.New("too many redirects")
+)
+
+// Config is what the layer is built from.
+type Config struct {
+	// Engine decides every request and writes its audit record. Required.
+	Engine *authz.Engine
+	// Settings supplies the timeouts and HTTP limits. It must be valid: the
+	// zero value is refused, so an unconfigured layer cannot run without
+	// timeouts.
+	Settings settings.Settings
+	// Resolver looks up hostnames. Nil uses the system resolver.
+	Resolver Resolver
+	// RootCAs are the trusted roots for HTTPS. Nil uses the system roots.
+	RootCAs *x509.CertPool
+	// Now supplies the time warrant windows are judged against. Nil uses
+	// time.Now.
+	Now func() time.Time
+}
+
+// Layer is the enforced network layer. Scanners receive a Layer (or a Client
+// from it) and have no other way onto the network: it is the only code in
+// Tessera that opens a connection, and it asks the authorization engine before
+// it does.
+type Layer struct {
+	engine   *authz.Engine
+	timeouts settings.TimeoutSettings
+	http     settings.HTTPSettings
+	resolver Resolver
+	roots    *x509.CertPool
+	now      func() time.Time
+}
+
+// New builds a layer.
+func New(cfg Config) (*Layer, error) {
+	if cfg.Engine == nil {
+		return nil, errors.New("transport: an authorization engine is required")
+	}
+	if err := cfg.Settings.Validate(); err != nil {
+		return nil, fmt.Errorf("transport: the settings are not usable: %w", err)
+	}
+	l := &Layer{
+		engine:   cfg.Engine,
+		timeouts: cfg.Settings.Timeouts,
+		http:     cfg.Settings.HTTP,
+		resolver: cfg.Resolver,
+		roots:    cfg.RootCAs,
+		now:      cfg.Now,
+	}
+	if l.resolver == nil {
+		l.resolver = net.DefaultResolver
+	}
+	if l.now == nil {
+		l.now = time.Now
+	}
+	return l, nil
+}
+
+// Check is the authority one unit of scanning work acts under: the warrant it
+// relies on, the run it belongs to, and the tier the check declares for
+// itself. Every request the check makes is decided and recorded against it.
+type Check struct {
+	WarrantID string
+	RunID     string
+	// Tier is the check's declared tier. A client contacts the target, so it
+	// is at least active-safe: a passive check sends nothing to the target and
+	// gets no client.
+	Tier authz.Tier
+	// Approval is the operator's approval of RunID, needed only for intrusive
+	// checks. It is passed to the engine untouched; nothing in the transport
+	// ever creates one.
+	Approval *authz.Approval
+}
+
+// Client returns an HTTP client bound to the check. The binding is fixed: the
+// warrant, run, tier and approval cannot be changed through the client.
+func (l *Layer) Client(c Check) (*Client, error) {
+	switch {
+	case strings.TrimSpace(c.WarrantID) == "":
+		return nil, errors.New("transport: name the warrant the check runs under")
+	case strings.TrimSpace(c.RunID) == "":
+		return nil, errors.New("transport: name the run the check belongs to")
+	case !c.Tier.Valid():
+		return nil, errors.New("transport: the check declares no valid tier")
+	case c.Tier < authz.TierActiveSafe:
+		return nil, errors.New("transport: a passive check sends nothing to the target, so it gets no client; declare active-safe or above to contact it")
+	}
+	if c.Approval != nil {
+		a := *c.Approval
+		c.Approval = &a
+	}
+	return newClient(l, c), nil
+}
+
+// refusal wraps an engine verdict so callers can test for ErrRefused as well as
+// for the verdict's own reason.
+func refusal(err error) error {
+	return fmt.Errorf("%w: %w", ErrRefused, err)
+}
