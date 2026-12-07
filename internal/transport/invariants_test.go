@@ -148,3 +148,42 @@ func isInner(x ast.Expr) bool {
 	sel, ok := x.(*ast.SelectorExpr)
 	return ok && sel.Sel.Name == "inner"
 }
+
+func TestEveryRequestWaitsForTheRateLimitBeforeItIsDecided(t *testing.T) {
+	// The enforcer takes its slot under the rate limits exactly once, ahead of
+	// the decision, so the decision is made right before the send and a wait
+	// cannot carry a request past the end of its warrant.
+	for name, f := range parsePackage(t) {
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || name != "http.go" || fn.Name.Name != "RoundTrip" {
+				continue
+			}
+			var waits, decides []token.Pos
+			ast.Inspect(fn, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+						switch {
+						case sel.Sel.Name == "wait" && isLimiter(sel.X):
+							waits = append(waits, call.Pos())
+						case sel.Sel.Name == "Decide":
+							decides = append(decides, call.Pos())
+						}
+					}
+				}
+				return true
+			})
+			if len(waits) != 1 || len(decides) != 1 || waits[0] > decides[0] {
+				t.Errorf("RoundTrip must wait for the rate limit exactly once, before it decides")
+			}
+			return
+		}
+	}
+	t.Error("the enforcer's RoundTrip was not found")
+}
+
+// isLimiter reports whether x is the layer's limiter (c.layer.limiter).
+func isLimiter(x ast.Expr) bool {
+	sel, ok := x.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == "limiter"
+}

@@ -104,6 +104,9 @@ type env struct {
 	resolver *fakeResolver
 	roots    *x509.CertPool
 	layer    *Layer
+	// clock drives the layer's rate limiter. Waiting moves it forward instead
+	// of sleeping, so no test is ever slowed by the limits.
+	clock *fakeClock
 }
 
 func newEnv(t testing.TB, scope []string, warrantTier authz.Tier, opts ...envOption) *env {
@@ -149,6 +152,12 @@ func newEnv(t testing.TB, scope []string, warrantTier authz.Tier, opts ...envOpt
 		t.Fatal(err)
 	}
 	e.layer = layer
+	e.clock = newFakeClock()
+	rlim, err := newLimiter(cfg.settings.RateLimit, e.clock.clock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer.limiter = rlim
 	return e
 }
 

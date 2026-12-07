@@ -234,6 +234,14 @@ func (e *enforcer) RoundTrip(req *http.Request) (*http.Response, error) {
 	out.Header = e.client.outgoingHeader(req.Header)
 
 	c := e.client
+	// Wait for a slot under the rate limits first, so the decision below is
+	// made right before the send. Decided first, a request could sit in the
+	// queue past the end of the warrant's window or its revocation and still
+	// go out. A request the engine then refuses has used up its slot, which
+	// only ever slows scanning down.
+	if err := c.layer.limiter.wait(ctx, out.URL.Hostname()); err != nil {
+		return nil, err
+	}
 	err := c.layer.engine.Decide(authz.Request{
 		WarrantID: c.check.WarrantID,
 		RunID:     c.check.RunID,
@@ -251,7 +259,6 @@ func (e *enforcer) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return nil, refusal(err)
 	}
-	// The rate limiter belongs here: after the decision, before the send.
 	return e.inner.RoundTrip(out)
 }
 
