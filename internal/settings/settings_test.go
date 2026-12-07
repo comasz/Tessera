@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,5 +126,22 @@ func TestHTTPDefaultsAndPartialOverride(t *testing.T) {
 	}
 	if s.HTTP.UserAgent != "Tessera" || s.HTTP.MaxHeaderBytes != 1<<16 {
 		t.Fatalf("an override of one field reset the others: %+v", s.HTTP)
+	}
+}
+
+func TestValidateRefusesNonFiniteRates(t *testing.T) {
+	// JSON cannot spell these, but a Settings built in code can, and a NaN
+	// would slip past a "<= 0" comparison.
+	for name, edit := range map[string]func(*Settings){
+		"NaN global":   func(s *Settings) { s.RateLimit.GlobalPerSecond = math.NaN() },
+		"NaN per host": func(s *Settings) { s.RateLimit.PerHostPerSecond = math.NaN() },
+		"Inf global":   func(s *Settings) { s.RateLimit.GlobalPerSecond = math.Inf(1) },
+		"Inf per host": func(s *Settings) { s.RateLimit.PerHostPerSecond = math.Inf(1) },
+	} {
+		s := Default()
+		edit(&s)
+		if err := s.Validate(); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
 	}
 }
