@@ -25,14 +25,23 @@ Scanner asks the enforced transport for a host
    allowed
       │
       ▼
-   Rate-limit, send the non-destructive request,
-   write an audit record, return the response
+   Send the non-destructive request,
+   return the response (the request waited for its
+   rate-limit slot before it was decided: see below)
       │
       ▼
    Posture check turns the response into findings
 ```
 
 Every box that touches a target sits behind the scope resolver. There is no path from a scanner to the network that does not pass through it.
+
+## Rate limits
+
+Every request, and every redirect hop, takes a slot under two limits from the settings before it goes out: one ceiling across all targets, and one for each host. The request has to fit under both, so a target is never flooded however many checks run at once. The `burst` setting is how many requests may go out back to back, to one host and across all targets, before the rates apply.
+
+The wait comes before the decision, not after it. A request that waited after being decided could sit in the queue past the end of its warrant's window, or past a revocation, and still go out. Waiting first means the engine decides right before the send. The price is that a request the engine then refuses has used up a slot, which only ever slows scanning down.
+
+A request whose wait would run past the time it has left is not sent. It fails with a rate-limit error, and because nothing was attempted nothing is recorded as allowed. Hosts are limited by name, with case, a trailing dot and the IPv4-in-IPv6 spelling of an address treated as the same host.
 
 ## Redirects and DNS answers
 

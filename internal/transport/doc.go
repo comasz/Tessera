@@ -6,7 +6,11 @@
 // (the warrant it relies on, its run and its tier) and receives a Client bound
 // to it. The Client sends GET and HEAD requests and nothing else, and for each:
 //
-//   - The engine decides first and writes the audit record, before the name is
+//   - The request first takes a slot under the rate limits in the settings: one
+//     ceiling across all targets and one per host. The wait comes before the
+//     decision so that a queued request cannot outlive its warrant. A request
+//     whose wait would pass its deadline is not sent.
+//   - The engine then decides and writes the audit record, before the name is
 //     looked up and before anything is sent. If the decision cannot be
 //     recorded, nothing is sent.
 //   - Every redirect is a new request, decided and recorded on its own, so a
