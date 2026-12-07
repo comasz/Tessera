@@ -32,9 +32,9 @@ var (
 type Config struct {
 	// Engine decides every request and writes its audit record. Required.
 	Engine *authz.Engine
-	// Settings supplies the timeouts and HTTP limits. It must be valid: the
-	// zero value is refused, so an unconfigured layer cannot run without
-	// timeouts.
+	// Settings supplies the timeouts, HTTP limits and rate limits. It must be
+	// valid: the zero value is refused, so an unconfigured layer cannot run
+	// without timeouts or without a rate limit.
 	Settings settings.Settings
 	// Resolver looks up hostnames. Nil uses the system resolver.
 	Resolver Resolver
@@ -56,6 +56,9 @@ type Layer struct {
 	resolver Resolver
 	roots    *x509.CertPool
 	now      func() time.Time
+	// limiter holds back every request that would go out faster than the
+	// settings allow. New always builds one; there is no way to leave it out.
+	limiter *limiter
 }
 
 // New builds a layer.
@@ -66,7 +69,12 @@ func New(cfg Config) (*Layer, error) {
 	if err := cfg.Settings.Validate(); err != nil {
 		return nil, fmt.Errorf("transport: the settings are not usable: %w", err)
 	}
+	lim, err := newLimiter(cfg.Settings.RateLimit, realClock())
+	if err != nil {
+		return nil, fmt.Errorf("transport: the settings are not usable: %w", err)
+	}
 	l := &Layer{
+		limiter:  lim,
 		engine:   cfg.Engine,
 		timeouts: cfg.Settings.Timeouts,
 		http:     cfg.Settings.HTTP,

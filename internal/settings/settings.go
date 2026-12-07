@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"time"
 
@@ -64,7 +65,8 @@ type RateLimitSettings struct {
 	GlobalPerSecond float64 `json:"global_per_second"`
 	// PerHostPerSecond is the most requests per second to one host (default 2).
 	PerHostPerSecond float64 `json:"per_host_per_second"`
-	// Burst is the short-term burst allowed above the per-host rate (default 2).
+	// Burst is the most requests that may go out back to back, to one host and
+	// across all targets, before the rates above apply (default 2).
 	Burst int `json:"burst"`
 }
 
@@ -181,6 +183,9 @@ func (s Settings) Validate() error {
 	}
 	rl := s.RateLimit
 	switch {
+	case math.IsNaN(rl.GlobalPerSecond) || math.IsInf(rl.GlobalPerSecond, 0) ||
+		math.IsNaN(rl.PerHostPerSecond) || math.IsInf(rl.PerHostPerSecond, 0):
+		return errors.New("rate_limit rates must be finite numbers")
 	case rl.GlobalPerSecond <= 0:
 		return errors.New("rate_limit.global_per_second must be greater than 0")
 	case rl.PerHostPerSecond <= 0:
