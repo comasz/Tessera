@@ -36,6 +36,19 @@ func TestAHostnameResolvingToAnUnpermittedAddressIsNotContacted(t *testing.T) {
 		"loopback then public":     "127.0.0.1 192.0.2.10",
 		"public then metadata":     "2001:db8::1 169.254.169.254",
 		"mapped private in a list": "192.0.2.10 ::ffff:10.0.0.5",
+
+		// Special-purpose space, and addresses that lead into it.
+		"this network":              "0.0.0.1",
+		"IETF protocol assignments": "192.0.0.8",
+		"benchmarking":              "198.18.0.1",
+		"class E":                   "240.0.0.1",
+		"IPv4-compatible loopback":  "::7f00:1",
+		"unassigned IPv6 space":     "4000::1",
+		"Teredo":                    "2001:0:c000:20a::1",
+		"NAT64 loopback":            "64:ff9b::7f00:1",
+		"NAT64 cloud metadata":      "64:ff9b::a9fe:a9fe",
+		"6to4 private":              "2002:a00:1::1",
+		"public then NAT64 private": "192.0.2.10 64:ff9b::a00:1",
 	}
 	for name, answer := range answers {
 		t.Run(name, func(t *testing.T) {
@@ -234,6 +247,9 @@ func TestSocketLevelGuardRefusesAnUnpermittedAddress(t *testing.T) {
 	for _, addr := range []string{
 		"127.0.0.1:80", "[::1]:80", "10.0.0.5:80", "169.254.169.254:80", "[fe80::1%eth0]:80",
 		"[::ffff:10.0.0.5]:80", "[::ffff:127.0.0.1]:80", "not an address",
+		// Reserved space and the wrapped forms of addresses that are refused.
+		"0.0.0.1:80", "198.18.0.1:80", "240.0.0.1:80", "[::7f00:1]:80",
+		"[64:ff9b::7f00:1]:80", "[64:ff9b::a9fe:a9fe]:80", "[2002:7f00:1::1]:80", "[2001:0:c000:20a::1]:80",
 	} {
 		if err := control("tcp", addr, nil); !errors.Is(err, ErrRefused) {
 			t.Errorf("%s: got %v, want a refusal", addr, err)

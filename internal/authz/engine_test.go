@@ -128,7 +128,10 @@ func resolvedEngine(t *testing.T) (*Engine, *MemorySink, Warrant, time.Time) {
 
 func TestCheckResolvedAllowsWithoutAnotherRecord(t *testing.T) {
 	e, sink, _, now := resolvedEngine(t)
-	for _, as := range [][]string{{"192.0.2.10"}, {"2001:db8::1"}, {"10.0.0.2"}, {"192.0.2.10", "10.0.0.1"}} {
+	for _, as := range [][]string{
+		{"192.0.2.10"}, {"2001:db8::1"}, {"10.0.0.2"}, {"192.0.2.10", "10.0.0.1"},
+		{"64:ff9b::c000:20a"}, {"2002:c000:20a::1"}, // wrapped, and the address inside is public
+	} {
 		req := Request{WarrantID: "w-1", Host: "app.example.com", Tier: TierActiveSafe}
 		if err := e.CheckResolved(req, addrs(t, as...), now); err != nil {
 			t.Errorf("%v: %v", as, err)
@@ -153,6 +156,9 @@ func TestCheckResolvedRefusalsAreAudited(t *testing.T) {
 		{"loopback", "app.example.com", []string{"127.0.0.1"}, now, ErrAddressNotPermitted},
 		{"cloud metadata", "app.example.com", []string{"169.254.169.254"}, now, ErrAddressNotPermitted},
 		{"private not named", "app.example.com", []string{"192.168.1.1"}, now, ErrAddressNotPermitted},
+		{"cloud metadata behind NAT64", "app.example.com", []string{"64:ff9b::a9fe:a9fe"}, now, ErrAddressNotPermitted},
+		{"loopback behind 6to4", "app.example.com", []string{"2002:7f00:1::1"}, now, ErrAddressNotPermitted},
+		{"benchmarking space", "app.example.com", []string{"198.18.0.1"}, now, ErrAddressNotPermitted},
 		{"one bad address spoils the answer", "app.example.com", []string{"192.0.2.10", "127.0.0.1"}, now, ErrAddressNotPermitted},
 		{"empty answer", "app.example.com", nil, now, ErrAddressNotPermitted},
 		{"host out of scope even if address is named", "evil.example.net", []string{"10.0.0.1"}, now, ErrOutOfScope},
