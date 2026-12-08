@@ -43,6 +43,8 @@ The wait comes before the decision, not after it. A request that waited after be
 
 A request whose wait would run past the time it has left is not sent. It fails with a rate-limit error, and because nothing was attempted nothing is recorded as allowed. Hosts are limited by name, with case, a trailing dot and the IPv4-in-IPv6 spelling of an address treated as the same host.
 
+Limiting by name is not enough on its own: a wildcard scope can hold any number of names that all point at one machine, and each name would have a budget of its own. So every connection also takes a slot under a third limit, `per_address_per_second`, keyed on the IP address the name resolved to (an IPv4-in-IPv6 spelling and an IPv6 zone count as the same address). The slot is taken after the address has been checked against the warrant and just before the connection is made. The socket-level address check that follows judges the warrant again, so a warrant that ended or was revoked while the connection queued still stops it. This wait comes out of the dial timeout: if the address is too busy to be reached within it, the connection fails with the same rate-limit error and nothing is sent. If a name resolves to several addresses, one that is held back is skipped in favour of the next. Rate-limited connections are not audited, for the same reason as above.
+
 ## Redirects and DNS answers
 
 The flow above runs for every request, including each redirect a server sends. A redirect to a host outside the warrant is refused and recorded like any other request, so a server in scope cannot lead the scanner out of it.

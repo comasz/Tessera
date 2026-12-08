@@ -83,10 +83,27 @@ func (d *dialer) verified(ctx context.Context, host string) ([]netip.Addr, error
 
 // connect dials the checked addresses in turn. The time left is shared out
 // between the addresses still to try, so one dead address cannot use it all.
+//
+// Each address takes a slot under the per-address rate limit just before it is
+// dialed, so many names that lead to one machine still reach it at a bounded
+// rate. The slot is taken before the socket-level check in control, which then
+// judges the address against the warrant at the moment of the connection: a
+// warrant that ended or was revoked while the dial queued stops it there. The
+// wait comes out of the dial timeout, so a machine kept busy by other names
+// ends the dial with ErrRateLimited rather than holding it open.
 func (d *dialer) connect(ctx context.Context, host string, addrs []netip.Addr, port uint16) (net.Conn, error) {
 	nd := net.Dialer{Control: d.control(host)}
 	var errs []error
 	for i, a := range addrs {
+		if err := d.layer.limiter.waitAddress(ctx, a); err != nil {
+			errs = append(errs, err)
+			// A hold-up on one address says nothing about the next, but the
+			// time it used is gone, so only go on while there is some left.
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
 		attempt, cancel := shareOfDeadline(ctx, len(addrs)-i)
 		conn, err := nd.DialContext(attempt, "tcp", netip.AddrPortFrom(a, port).String())
 		cancel()

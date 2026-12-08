@@ -65,8 +65,13 @@ type RateLimitSettings struct {
 	GlobalPerSecond float64 `json:"global_per_second"`
 	// PerHostPerSecond is the most requests per second to one host (default 2).
 	PerHostPerSecond float64 `json:"per_host_per_second"`
-	// Burst is the most requests that may go out back to back, to one host and
-	// across all targets, before the rates above apply (default 2).
+	// PerAddressPerSecond is the most connections per second to one IP address
+	// (default 2). Many host names can point at one address, so this holds the
+	// machine behind them to a rate however many names reach it.
+	PerAddressPerSecond float64 `json:"per_address_per_second"`
+	// Burst is the most requests that may go out back to back, to one host, to
+	// one address and across all targets, before the rates above apply
+	// (default 2).
 	Burst int `json:"burst"`
 }
 
@@ -115,9 +120,10 @@ func Default() Settings {
 	return Settings{
 		Scope: ScopeSettings{MinIPv4Prefix: lim.MinIPv4Prefix, MinIPv6Prefix: lim.MinIPv6Prefix},
 		RateLimit: RateLimitSettings{
-			GlobalPerSecond:  20,
-			PerHostPerSecond: 2,
-			Burst:            2,
+			GlobalPerSecond:     20,
+			PerHostPerSecond:    2,
+			PerAddressPerSecond: 2,
+			Burst:               2,
 		},
 		Timeouts: TimeoutSettings{
 			Dial:         Duration(5 * time.Second),
@@ -184,7 +190,8 @@ func (s Settings) Validate() error {
 	rl := s.RateLimit
 	switch {
 	case math.IsNaN(rl.GlobalPerSecond) || math.IsInf(rl.GlobalPerSecond, 0) ||
-		math.IsNaN(rl.PerHostPerSecond) || math.IsInf(rl.PerHostPerSecond, 0):
+		math.IsNaN(rl.PerHostPerSecond) || math.IsInf(rl.PerHostPerSecond, 0) ||
+		math.IsNaN(rl.PerAddressPerSecond) || math.IsInf(rl.PerAddressPerSecond, 0):
 		return errors.New("rate_limit rates must be finite numbers")
 	case rl.GlobalPerSecond <= 0:
 		return errors.New("rate_limit.global_per_second must be greater than 0")
@@ -192,6 +199,10 @@ func (s Settings) Validate() error {
 		return errors.New("rate_limit.per_host_per_second must be greater than 0")
 	case rl.PerHostPerSecond > rl.GlobalPerSecond:
 		return errors.New("rate_limit.per_host_per_second cannot exceed rate_limit.global_per_second")
+	case rl.PerAddressPerSecond <= 0:
+		return errors.New("rate_limit.per_address_per_second must be greater than 0")
+	case rl.PerAddressPerSecond > rl.GlobalPerSecond:
+		return errors.New("rate_limit.per_address_per_second cannot exceed rate_limit.global_per_second")
 	case rl.Burst < 1:
 		return errors.New("rate_limit.burst must be at least 1")
 	}

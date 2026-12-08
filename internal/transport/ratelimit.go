@@ -91,22 +91,59 @@ func (b *bucket) idle(now time.Time, rate, burst float64) bool {
 	return b.tokens+math.Max(0, now.Sub(b.last).Seconds())*rate >= burst
 }
 
-// limiter enforces the rate limits from the settings: one global ceiling over
-// every target, and one ceiling per host. A request has to fit under both.
-type limiter struct {
-	clk        clock
-	globalRate float64
-	hostRate   float64
-	burst      float64
-
-	mu      sync.Mutex
-	global  bucket
-	hosts   map[string]*bucket
+// table is a set of buckets that share one rate, one per key. Keys come from
+// the network (a redirect can name any host, a DNS answer any address), so idle
+// buckets are swept out as the table grows: a full bucket is the same as no
+// bucket.
+type table struct {
+	rate    float64
+	m       map[string]*bucket
 	pruneAt int
 }
 
+func newTable(rate float64) *table {
+	return &table{rate: rate, m: map[string]*bucket{}, pruneAt: pruneFloor}
+}
+
+// get returns the bucket for a key, creating a full one if it is new.
+func (t *table) get(key string, now time.Time, burst float64) *bucket {
+	if b, ok := t.m[key]; ok {
+		return b
+	}
+	if len(t.m) >= t.pruneAt {
+		for k, b := range t.m {
+			if b.idle(now, t.rate, burst) {
+				delete(t.m, k)
+			}
+		}
+		t.pruneAt = max(pruneFloor, 2*len(t.m))
+	}
+	b := &bucket{tokens: burst, last: now}
+	t.m[key] = b
+	return b
+}
+
+// limiter enforces the rate limits from the settings: one global ceiling over
+// every target, one ceiling per host, and one per IP address. A request has to
+// fit under the global and host ceilings (wait), and a connection to an address
+// under that address's own (waitAddress).
+type limiter struct {
+	clk        clock
+	globalRate float64
+	burst      float64
+
+	mu     sync.Mutex
+	global bucket
+	hosts  *table
+	addrs  *table
+}
+
 func newLimiter(rl settings.RateLimitSettings, clk clock) (*limiter, error) {
-	for name, v := range map[string]float64{"global_per_second": rl.GlobalPerSecond, "per_host_per_second": rl.PerHostPerSecond} {
+	for name, v := range map[string]float64{
+		"global_per_second":      rl.GlobalPerSecond,
+		"per_host_per_second":    rl.PerHostPerSecond,
+		"per_address_per_second": rl.PerAddressPerSecond,
+	} {
 		if !(v > 0) || math.IsInf(v, 0) {
 			return nil, fmt.Errorf("rate_limit.%s must be a number greater than 0", name)
 		}
@@ -118,32 +155,51 @@ func newLimiter(rl settings.RateLimitSettings, clk clock) (*limiter, error) {
 	return &limiter{
 		clk:        clk,
 		globalRate: rl.GlobalPerSecond,
-		hostRate:   rl.PerHostPerSecond,
 		burst:      burst,
 		global:     bucket{tokens: burst, last: clk.now()},
-		hosts:      map[string]*bucket{},
-		pruneAt:    pruneFloor,
+		hosts:      newTable(rl.PerHostPerSecond),
+		addrs:      newTable(rl.PerAddressPerSecond),
 	}, nil
 }
 
 // wait blocks until a request to host may be sent, or returns an error and
 // sends nothing: ctx ended, or the wait would outlast ctx's deadline. A request
 // that does not go out gives its place back, so a caller that gives up does not
-// slow the others.
+// slow the others. It takes a slot under the global and the host ceilings.
 func (l *limiter) wait(ctx context.Context, host string) error {
-	key := hostKey(host)
+	return l.pace(ctx, l.hosts, hostKey(host), true)
+}
 
+// waitAddress is the same wait for a connection to one IP address, under that
+// address's ceiling alone: the request that led to the connection has already
+// taken its global slot in wait. Names are many and addresses are few, so this
+// is what keeps one machine from being flooded through a wildcard of names.
+func (l *limiter) waitAddress(ctx context.Context, addr netip.Addr) error {
+	return l.pace(ctx, l.addrs, addrKey(addr), false)
+}
+
+// pace takes a slot from the key's bucket in tbl (and from the global one if
+// global is set), then sleeps off any debt.
+func (l *limiter) pace(ctx context.Context, tbl *table, key string, global bool) error {
 	l.mu.Lock()
 	now := l.clk.now()
-	hb := l.hostBucket(key, now)
-	delay := max(l.global.take(now, l.globalRate, l.burst), hb.take(now, l.hostRate, l.burst))
+	b := tbl.get(key, now, l.burst)
+	delay := b.take(now, tbl.rate, l.burst)
+	if global {
+		delay = max(delay, l.global.take(now, l.globalRate, l.burst))
+	}
+	giveBack := func() {
+		b.refund(l.burst)
+		if global {
+			l.global.refund(l.burst)
+		}
+	}
 	if delay <= 0 {
 		l.mu.Unlock()
 		return nil
 	}
 	if dl, ok := ctx.Deadline(); ok && delay > time.Until(dl) {
-		l.global.refund(l.burst)
-		hb.refund(l.burst)
+		giveBack()
 		l.mu.Unlock()
 		return fmt.Errorf("%w: the rate limit would hold this request for %s, longer than the time it has left",
 			ErrRateLimited, delay.Round(time.Millisecond))
@@ -152,33 +208,11 @@ func (l *limiter) wait(ctx context.Context, host string) error {
 
 	if err := l.clk.sleep(ctx, delay); err != nil {
 		l.mu.Lock()
-		l.global.refund(l.burst)
-		hb.refund(l.burst)
+		giveBack()
 		l.mu.Unlock()
 		return err
 	}
 	return nil
-}
-
-// hostBucket returns the bucket for a host, creating a full one if it is new.
-// Names come from the network (a redirect can name any host), so idle buckets
-// are swept out as the table grows: a full bucket is the same as no bucket.
-// The caller holds l.mu.
-func (l *limiter) hostBucket(key string, now time.Time) *bucket {
-	if b, ok := l.hosts[key]; ok {
-		return b
-	}
-	if len(l.hosts) >= l.pruneAt {
-		for k, b := range l.hosts {
-			if b.idle(now, l.hostRate, l.burst) {
-				delete(l.hosts, k)
-			}
-		}
-		l.pruneAt = max(pruneFloor, 2*len(l.hosts))
-	}
-	b := &bucket{tokens: l.burst, last: now}
-	l.hosts[key] = b
-	return b
 }
 
 // hostKey is the name a host is limited under. Spellings of the same host that
@@ -187,7 +221,13 @@ func (l *limiter) hostBucket(key string, now time.Time) *bucket {
 func hostKey(host string) string {
 	h := strings.ToLower(strings.TrimSuffix(host, "."))
 	if a, err := netip.ParseAddr(h); err == nil {
-		return a.Unmap().WithZone("").String()
+		return addrKey(a)
 	}
 	return h
+}
+
+// addrKey is the key an address is limited under: IPv4-in-IPv6 is the IPv4
+// address it carries, and a zone does not make a different machine.
+func addrKey(a netip.Addr) string {
+	return a.Unmap().WithZone("").String()
 }

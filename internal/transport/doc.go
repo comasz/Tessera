@@ -20,6 +20,9 @@
 //     looked up once, the engine checks every address in the answer, and the
 //     connection is made to a checked address by number. The address is checked
 //     once more at the socket, just before the connection is made.
+//   - Each connection also takes a slot under a per-address ceiling, so many
+//     names that lead to one machine cannot flood it. That wait comes just
+//     before the socket-level check, which judges the warrant again after it.
 //   - There is no proxy, no reused connection, no cookie jar, no credentials,
 //     no request body and no header beyond Accept, Accept-Language and the
 //     User-Agent from the settings.
