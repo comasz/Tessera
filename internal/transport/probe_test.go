@@ -449,6 +449,16 @@ func TestAHostnameResolvingToAnUnpermittedAddressIsNotProbed(t *testing.T) {
 		"shared space":         "100.64.0.1",
 		"public then loopback": "192.0.2.10 127.0.0.1",
 		"loopback then public": "127.0.0.1 192.0.2.10",
+
+		// Special-purpose space, and addresses that lead into it.
+		"benchmarking":              "198.18.0.1",
+		"class E":                   "240.0.0.1",
+		"IPv4-compatible loopback":  "::7f00:1",
+		"Teredo":                    "2001:0:c000:20a::1",
+		"NAT64 loopback":            "64:ff9b::7f00:1",
+		"NAT64 cloud metadata":      "64:ff9b::a9fe:a9fe",
+		"6to4 loopback":             "2002:7f00:1::1",
+		"public then NAT64 private": "192.0.2.10 64:ff9b::a00:1",
 	}
 	for name, answer := range answers {
 		t.Run(name, func(t *testing.T) {
