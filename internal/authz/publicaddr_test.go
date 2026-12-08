@@ -122,6 +122,41 @@ func TestDocumentationRangesStayPublic(t *testing.T) {
 	}
 }
 
+// The wrapped forms are recognised by their prefix alone. An address next to the
+// prefix must not be unwrapped, or its tail would be read as an IPv4 address it
+// does not carry.
+func TestOnlyTheExactNAT64And6to4PrefixesAreUnwrapped(t *testing.T) {
+	for _, s := range []string{
+		"64:ff9b::1:0:c000:20a", // bits 64 to 96 are not zero: not the well-known prefix
+		"64:ff9b:0:1::c000:20a", // the same, one group earlier
+		"64:ff9a::c000:20a",     // the block before it
+		"64:ff9c::c000:20a",     // and the one after
+		"64:ff9b:1::c000:20a",   // NAT64 for local use, which cannot be unwrapped
+		"0:0:0:1:0:0:c000:20a",  // an IPv4-compatible look-alike
+		"2002:c000:20a::1%eth0", // zoned
+	} {
+		if a := netip.MustParseAddr(s); publicAddr(a) {
+			t.Errorf("%s counted as public", s)
+		}
+	}
+	// Ordinary global addresses whose groups happen to look like a loopback
+	// address are not 6to4 addresses and are not read as one.
+	for _, s := range []string{"2003:7f00:1::1", "3002:7f00:1::1", "2001:7f00:1::1"} {
+		if a := netip.MustParseAddr(s); !publicAddr(a) {
+			t.Errorf("%s is refused: %s", s, notPublicBecause(a))
+		}
+	}
+	// The ends of the two prefixes carry the IPv4 addresses 0.0.0.0 and
+	// 255.255.255.255, neither of which is public.
+	for _, s := range []string{
+		"64:ff9b::", "64:ff9b::ffff:ffff", "2002::", "2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+	} {
+		if a := netip.MustParseAddr(s); publicAddr(a) {
+			t.Errorf("%s counted as public", s)
+		}
+	}
+}
+
 func TestEveryReservedIPv6BlockIsRefusedEdgeToEdge(t *testing.T) {
 	for _, s := range reserved6 {
 		for _, a := range samples(netip.MustParsePrefix(s)) {
@@ -141,6 +176,8 @@ func TestOnlyGlobalUnicastSpaceIsPublicIPv6(t *testing.T) {
 		{"4000::", false}, // the first one after
 		{"2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff", false}, // the end of 2001::/23
 		{"2001:200::", true},                              // the first block after it
+		{"2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff", true}, // the address before 6to4
+		{"2003::", true},                                  // and the one after it, which is not 6to4
 		{"2001:db8::1", true},
 		{"2000::", true}, // the ends of 2000::/3
 		{"3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", true},
