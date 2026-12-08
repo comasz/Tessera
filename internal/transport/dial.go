@@ -46,6 +46,14 @@ func (d *dialer) DialContext(ctx context.Context, network, address string) (net.
 		return nil, fmt.Errorf("%w: %q is not a valid port", ErrInvalidRequest, portText)
 	}
 
+	return d.open(ctx, host, uint16(port))
+}
+
+// open resolves host, has the engine check the whole answer, and connects to a
+// checked address. It is the one way a connection is made, whether on behalf of
+// the HTTP transport or of a raw probe. The caller has already been through the
+// rate limit and the engine's decision for the request itself.
+func (d *dialer) open(ctx context.Context, host string, port uint16) (net.Conn, error) {
 	// One budget for the lookup and the connection, from the settings.
 	ctx, cancel := context.WithTimeout(ctx, d.layer.timeouts.Dial.D())
 	defer cancel()
@@ -54,7 +62,7 @@ func (d *dialer) DialContext(ctx context.Context, network, address string) (net.
 	if err != nil {
 		return nil, err
 	}
-	return d.connect(ctx, host, addrs, uint16(port))
+	return d.connect(ctx, host, addrs, port)
 }
 
 // verified resolves host and returns its addresses only if the engine permits

@@ -53,6 +53,10 @@ type Layer struct {
 	engine   *authz.Engine
 	timeouts settings.TimeoutSettings
 	http     settings.HTTPSettings
+	tcp      settings.TCPSettings
+	// ports are the only ports a raw probe may connect to: the settings'
+	// common ports and exposed-service ports, and nothing else.
+	ports    map[int]struct{}
 	resolver Resolver
 	roots    *x509.CertPool
 	now      func() time.Time
@@ -78,6 +82,8 @@ func New(cfg Config) (*Layer, error) {
 		engine:   cfg.Engine,
 		timeouts: cfg.Settings.Timeouts,
 		http:     cfg.Settings.HTTP,
+		tcp:      cfg.Settings.TCP,
+		ports:    probePorts(cfg.Settings.Checks),
 		resolver: cfg.Resolver,
 		roots:    cfg.RootCAs,
 		now:      cfg.Now,
@@ -110,21 +116,31 @@ type Check struct {
 // Client returns an HTTP client bound to the check. The binding is fixed: the
 // warrant, run, tier and approval cannot be changed through the client.
 func (l *Layer) Client(c Check) (*Client, error) {
+	c, err := c.bind()
+	if err != nil {
+		return nil, err
+	}
+	return newClient(l, c), nil
+}
+
+// bind checks that a check can contact a target at all and returns a private
+// copy of it, so nothing the caller keeps a hold of can change it afterwards.
+func (c Check) bind() (Check, error) {
 	switch {
 	case strings.TrimSpace(c.WarrantID) == "":
-		return nil, errors.New("transport: name the warrant the check runs under")
+		return Check{}, errors.New("transport: name the warrant the check runs under")
 	case strings.TrimSpace(c.RunID) == "":
-		return nil, errors.New("transport: name the run the check belongs to")
+		return Check{}, errors.New("transport: name the run the check belongs to")
 	case !c.Tier.Valid():
-		return nil, errors.New("transport: the check declares no valid tier")
+		return Check{}, errors.New("transport: the check declares no valid tier")
 	case c.Tier < authz.TierActiveSafe:
-		return nil, errors.New("transport: a passive check sends nothing to the target, so it gets no client; declare active-safe or above to contact it")
+		return Check{}, errors.New("transport: a passive check sends nothing to the target, so it gets no client; declare active-safe or above to contact it")
 	}
 	if c.Approval != nil {
 		a := *c.Approval
 		c.Approval = &a
 	}
-	return newClient(l, c), nil
+	return c, nil
 }
 
 // refusal wraps an engine verdict so callers can test for ErrRefused as well as
