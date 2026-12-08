@@ -51,6 +51,21 @@ The flow above runs for every request, including each redirect a server sends. A
 
 A host name in scope is not enough on its own. After the name is resolved, every address in the answer is checked against the warrant, and the connection is made to a checked address rather than to the name. A hostile or changing DNS answer therefore cannot steer a request to loopback, private or other space the warrant does not cover. A refusal at this step is written to the audit log with the same warrant id.
 
+### What counts as a public address
+
+A host name in scope vouches only for addresses that are publicly routable. Any other address in the answer has to be named in the warrant, written the way it appears in the answer, or the whole answer is refused.
+
+- **IPv4.** Refused: "this network" (`0.0.0.0/8`), private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), shared address space (`100.64.0.0/10`), loopback, link-local (which holds cloud metadata services), the IETF protocol block (`192.0.0.0/24`), the retired 6to4 relay block (`192.88.99.0/24`), benchmarking (`198.18.0.0/15`), multicast and the reserved class E block (`240.0.0.0/4`, which holds the broadcast address).
+- **IPv6.** Only `2000::/3`, the space assigned for public use, counts. Anything outside it is refused, whatever it looks like: loopback, unspecified, IPv4-compatible and discard-only addresses, unique local, link-local, multicast and space nobody has been given. Inside it, `2001::/23` is refused too (Teredo, benchmarking and other protocol assignments).
+- **Addresses that carry an IPv4 address.** A NAT64 address (`64:ff9b::/96`) and a 6to4 address (`2002::/16`) are judged by the IPv4 address inside them, because that is where the traffic ends up. `64:ff9b::a9fe:a9fe` is the cloud metadata address reached through a gateway and is refused. The same form of a public address is fine, so a scanner on an IPv6-only network with DNS64 still reaches public targets.
+- **Documentation ranges.** `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` and `2001:db8::/32` stay public on purpose. They are not routed on the internet, and they are the only addresses examples and tests may use.
+
+Naming an address in the warrant permits exactly that address. A warrant that names `127.0.0.1` does not permit a NAT64 address that leads to it, and one that names a NAT64 address does not permit the IPv4 address inside it.
+
+One case cannot be recognised. A network can use a NAT64 prefix of its own, taken from ordinary global space, and then an address under it looks like any other IPv6 address and the IPv4 address inside it is not examined. Targets reached that way are checked as ordinary IPv6 addresses.
+
+The refusal says which kind of address it was, for example that the address is the NAT64 form of a link-local one, and the audit record carries the same text.
+
 ## Banners and TLS handshakes
 
 Active-safe enumeration also needs two things HTTP cannot give: the banner a service volunteers, and the certificate and negotiated parameters from a TLS handshake. These go through the same transport, in the same order as a request: a slot under the rate limits, then the decision and its audit record, then the address check, and only then the connection. Each probe is one audit record.
