@@ -66,7 +66,7 @@ func (f *fakeClock) slept() []time.Duration {
 }
 
 func rates(global, host float64, burst int) settings.RateLimitSettings {
-	return settings.RateLimitSettings{GlobalPerSecond: global, PerHostPerSecond: host, Burst: burst}
+	return settings.RateLimitSettings{GlobalPerSecond: global, PerHostPerSecond: host, PerAddressPerSecond: host, Burst: burst}
 }
 
 func testLimiter(t *testing.T, rl settings.RateLimitSettings) (*limiter, *fakeClock) {
@@ -266,7 +266,7 @@ func TestIdleHostBucketsAreSweptOut(t *testing.T) {
 		fc.advance(time.Second) // long enough for each bucket to refill
 	}
 	l.mu.Lock()
-	n := len(l.hosts)
+	n := len(l.hosts.m)
 	l.mu.Unlock()
 	if n > pruneFloor+1 {
 		t.Fatalf("%d host buckets kept, want at most %d: hostile redirects must not grow memory without bound", n, pruneFloor+1)
@@ -278,7 +278,7 @@ func TestIdleHostBucketsAreSweptOut(t *testing.T) {
 		mustWait(t, l2, "h"+strconv.Itoa(i)+".example.com")
 	}
 	l2.mu.Lock()
-	b, ok := l2.hosts["busy.example.com"]
+	b, ok := l2.hosts.m["busy.example.com"]
 	l2.mu.Unlock()
 	if !ok || b.tokens >= 1 {
 		t.Fatal("a bucket still in use was swept away")
@@ -438,7 +438,7 @@ func TestNewBuildsTheLimiterFromTheSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.limiter == nil || l.limiter.globalRate != 7 || l.limiter.hostRate != 3 || l.limiter.burst != 4 {
+	if l.limiter == nil || l.limiter.globalRate != 7 || l.limiter.hosts.rate != 3 || l.limiter.burst != 4 {
 		t.Fatalf("limiter = %+v, want rates 7, 3 and burst 4 from the settings", l.limiter)
 	}
 }
