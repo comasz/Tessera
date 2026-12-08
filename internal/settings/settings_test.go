@@ -33,7 +33,7 @@ func TestParseEmptyAndPartial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.RateLimit.PerHostPerSecond != 1 || s.RateLimit.GlobalPerSecond != 20 {
+	if s.RateLimit.PerHostPerSecond != 1 || s.RateLimit.GlobalPerSecond != 20 || s.RateLimit.PerAddressPerSecond != 2 {
 		t.Fatalf("partial override lost defaults: %+v", s.RateLimit)
 	}
 	if s.Timeouts.Request.D() != 30*time.Second || s.Timeouts.Dial.D() != 5*time.Second {
@@ -43,22 +43,24 @@ func TestParseEmptyAndPartial(t *testing.T) {
 
 func TestParseRefusals(t *testing.T) {
 	cases := map[string]string{
-		"unknown field":      `{"rate_limt":{}}`,
-		"key in file":        `{"ai_key":"x"}`,
-		"trailing content":   `{} {}`,
-		"bad duration":       `{"timeouts":{"dial":"soon"}}`,
-		"zero rate":          `{"rate_limit":{"global_per_second":0}}`,
-		"host above global":  `{"rate_limit":{"global_per_second":1,"per_host_per_second":5}}`,
-		"zero burst":         `{"rate_limit":{"burst":0}}`,
-		"negative timeout":   `{"timeouts":{"request":"-1s"}}`,
-		"intrusive default":  `{"checks":{"default_tier":"intrusive"}}`,
-		"unknown tier":       `{"checks":{"default_tier":"loud"}}`,
-		"bad port":           `{"checks":{"ports":[80,70000]}}`,
-		"duplicate port":     `{"checks":{"exposed_ports":[23,23]}}`,
-		"prefix too wide":    `{"scope":{"min_ipv4_prefix":0}}`,
-		"v6 prefix too long": `{"scope":{"min_ipv6_prefix":129}}`,
-		"zero expiry warn":   `{"checks":{"cert_expiry_warn_days":0}}`,
-		"not json":           `rate_limit: 1`,
+		"unknown field":        `{"rate_limt":{}}`,
+		"key in file":          `{"ai_key":"x"}`,
+		"trailing content":     `{} {}`,
+		"bad duration":         `{"timeouts":{"dial":"soon"}}`,
+		"zero rate":            `{"rate_limit":{"global_per_second":0}}`,
+		"host above global":    `{"rate_limit":{"global_per_second":1,"per_host_per_second":5}}`,
+		"zero burst":           `{"rate_limit":{"burst":0}}`,
+		"zero address rate":    `{"rate_limit":{"per_address_per_second":0}}`,
+		"address above global": `{"rate_limit":{"global_per_second":1,"per_host_per_second":1,"per_address_per_second":5}}`,
+		"negative timeout":     `{"timeouts":{"request":"-1s"}}`,
+		"intrusive default":    `{"checks":{"default_tier":"intrusive"}}`,
+		"unknown tier":         `{"checks":{"default_tier":"loud"}}`,
+		"bad port":             `{"checks":{"ports":[80,70000]}}`,
+		"duplicate port":       `{"checks":{"exposed_ports":[23,23]}}`,
+		"prefix too wide":      `{"scope":{"min_ipv4_prefix":0}}`,
+		"v6 prefix too long":   `{"scope":{"min_ipv6_prefix":129}}`,
+		"zero expiry warn":     `{"checks":{"cert_expiry_warn_days":0}}`,
+		"not json":             `rate_limit: 1`,
 
 		"empty user agent":      `{"http":{"user_agent":""}}`,
 		"long user agent":       `{"http":{"user_agent":"` + strings.Repeat("a", 201) + `"}}`,
@@ -133,10 +135,12 @@ func TestValidateRefusesNonFiniteRates(t *testing.T) {
 	// JSON cannot spell these, but a Settings built in code can, and a NaN
 	// would slip past a "<= 0" comparison.
 	for name, edit := range map[string]func(*Settings){
-		"NaN global":   func(s *Settings) { s.RateLimit.GlobalPerSecond = math.NaN() },
-		"NaN per host": func(s *Settings) { s.RateLimit.PerHostPerSecond = math.NaN() },
-		"Inf global":   func(s *Settings) { s.RateLimit.GlobalPerSecond = math.Inf(1) },
-		"Inf per host": func(s *Settings) { s.RateLimit.PerHostPerSecond = math.Inf(1) },
+		"NaN global":      func(s *Settings) { s.RateLimit.GlobalPerSecond = math.NaN() },
+		"NaN per host":    func(s *Settings) { s.RateLimit.PerHostPerSecond = math.NaN() },
+		"NaN per address": func(s *Settings) { s.RateLimit.PerAddressPerSecond = math.NaN() },
+		"Inf per address": func(s *Settings) { s.RateLimit.PerAddressPerSecond = math.Inf(1) },
+		"Inf global":      func(s *Settings) { s.RateLimit.GlobalPerSecond = math.Inf(1) },
+		"Inf per host":    func(s *Settings) { s.RateLimit.PerHostPerSecond = math.Inf(1) },
 	} {
 		s := Default()
 		edit(&s)
