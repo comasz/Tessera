@@ -50,3 +50,14 @@ Limiting by name is not enough on its own: a wildcard scope can hold any number 
 The flow above runs for every request, including each redirect a server sends. A redirect to a host outside the warrant is refused and recorded like any other request, so a server in scope cannot lead the scanner out of it.
 
 A host name in scope is not enough on its own. After the name is resolved, every address in the answer is checked against the warrant, and the connection is made to a checked address rather than to the name. A hostile or changing DNS answer therefore cannot steer a request to loopback, private or other space the warrant does not cover. A refusal at this step is written to the audit log with the same warrant id.
+
+## Banners and TLS handshakes
+
+Active-safe enumeration also needs two things HTTP cannot give: the banner a service volunteers, and the certificate and negotiated parameters from a TLS handshake. These go through the same transport, in the same order as a request: a slot under the rate limits, then the decision and its audit record, then the address check, and only then the connection. Each probe is one audit record.
+
+Two rules are specific to raw connections.
+
+- **A probe never writes.** A banner read connects and listens; it sends nothing. A handshake sends the opening of the TLS exchange and nothing after it. The transport never hands a scanner the connection, only what the server showed, so no scanner can put bytes of its own on the wire.
+- **Only listed ports.** A probe connects only to the ports in the settings (`checks.ports` and `checks.exposed_ports`), so a scan cannot turn into a port sweep. The settings also bound how much of a banner is read and for how long (`tcp.max_banner_bytes`, `tcp.banner_timeout`), so a server cannot keep a probe reading.
+
+A handshake reads the certificate whatever it is, including one that has expired, is self-signed or belongs to another name. It does not stop there: the chain is checked against the trusted roots afterwards and the reason it is not trusted is reported with the certificate. A host name must be written as a plain name or in the usual form of an address; forms such as `127.1` that different systems read differently are refused.

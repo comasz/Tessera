@@ -75,6 +75,14 @@ func TestParseRefusals(t *testing.T) {
 		"huge header cap":       `{"http":{"max_header_bytes":104857600}}`,
 		"unknown http field":    `{"http":{"follow_everything":true}}`,
 		"redirects as a string": `{"http":{"max_redirects":"5"}}`,
+
+		"tiny banner cap":         `{"tcp":{"max_banner_bytes":4}}`,
+		"huge banner cap":         `{"tcp":{"max_banner_bytes":104857600}}`,
+		"zero banner cap":         `{"tcp":{"max_banner_bytes":0}}`,
+		"zero banner timeout":     `{"tcp":{"banner_timeout":"0s"}}`,
+		"negative banner timeout": `{"tcp":{"banner_timeout":"-1s"}}`,
+		"hour-long banner wait":   `{"tcp":{"banner_timeout":"1h"}}`,
+		"unknown tcp field":       `{"tcp":{"send_this":"x"}}`,
 	}
 	for name, in := range cases {
 		if _, err := Parse(strings.NewReader(in)); err == nil {
@@ -147,5 +155,19 @@ func TestValidateRefusesNonFiniteRates(t *testing.T) {
 		if err := s.Validate(); err == nil {
 			t.Errorf("%s: expected an error", name)
 		}
+	}
+}
+
+func TestTCPDefaultsAndPartialOverride(t *testing.T) {
+	d := Default().TCP
+	if d.MaxBannerBytes != 4096 || d.BannerTimeout.D() != 3*time.Second {
+		t.Fatalf("documented defaults changed: %+v", d)
+	}
+	s, err := Parse(strings.NewReader(`{"tcp":{"banner_timeout":"500ms"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.TCP.BannerTimeout.D() != 500*time.Millisecond || s.TCP.MaxBannerBytes != 4096 {
+		t.Fatalf("an override of one field reset the other: %+v", s.TCP)
 	}
 }

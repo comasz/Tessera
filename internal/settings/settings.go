@@ -47,6 +47,8 @@ type Settings struct {
 	Timeouts TimeoutSettings `json:"timeouts"`
 	// HTTP shapes the enforced HTTP client.
 	HTTP HTTPSettings `json:"http"`
+	// TCP shapes the raw TCP and TLS probes (banner reads and handshakes).
+	TCP TCPSettings `json:"tcp"`
 	// Checks holds check defaults and thresholds.
 	Checks CheckSettings `json:"checks"`
 }
@@ -101,16 +103,32 @@ type HTTPSettings struct {
 	MaxHeaderBytes int64 `json:"max_header_bytes"`
 }
 
+// TCPSettings shape the raw TCP and TLS probes. They bound what a remote server
+// can make a probe read or wait for. Which ports a probe may connect to is set
+// by Checks.Ports and Checks.ExposedPorts.
+type TCPSettings struct {
+	// MaxBannerBytes caps how much of a service banner is read (default 4096).
+	// A server that sends more is cut off and the banner is marked truncated.
+	MaxBannerBytes int `json:"max_banner_bytes"`
+	// BannerTimeout is the longest a banner read waits for a server to speak
+	// or to finish (default 3s). A server that stays silent gets an empty
+	// banner, not an error. The whole-request timeout still applies on top.
+	BannerTimeout Duration `json:"banner_timeout"`
+}
+
 // CheckSettings are check defaults and thresholds.
 type CheckSettings struct {
 	// DefaultTier is the tier a new run starts at (default "passive").
 	// "intrusive" is not accepted here: it needs a warrant and a per-run approval.
 	DefaultTier string `json:"default_tier"`
-	// Ports are the common ports probed by active-safe enumeration.
+	// Ports are the common ports probed by active-safe enumeration. Together
+	// with ExposedPorts they are the only ports a raw TCP or TLS probe will
+	// connect to, so a probe cannot sweep ports the operator never listed.
 	Ports []int `json:"ports"`
 	// CertExpiryWarnDays flags certificates expiring within this many days (default 30).
 	CertExpiryWarnDays int `json:"cert_expiry_warn_days"`
-	// ExposedPorts are ports that should not be reachable from outside.
+	// ExposedPorts are ports that should not be reachable from outside. They
+	// are probed to see whether they are, so they are allowed to probes too.
 	ExposedPorts []int `json:"exposed_ports"`
 }
 
@@ -135,6 +153,10 @@ func Default() Settings {
 			MaxRedirects:   5,
 			MaxBodyBytes:   1 << 20,
 			MaxHeaderBytes: 1 << 16,
+		},
+		TCP: TCPSettings{
+			MaxBannerBytes: 4096,
+			BannerTimeout:  Duration(3 * time.Second),
 		},
 		Checks: CheckSettings{
 			DefaultTier:        authz.TierPassive.String(),
@@ -217,6 +239,9 @@ func (s Settings) Validate() error {
 	if err := s.HTTP.validate(); err != nil {
 		return err
 	}
+	if err := s.TCP.validate(); err != nil {
+		return err
+	}
 	t, err := authz.ParseTier(s.Checks.DefaultTier)
 	if err != nil {
 		return fmt.Errorf("checks.default_tier: %w", err)
@@ -261,6 +286,23 @@ func (h HTTPSettings) validate() error {
 	}
 	if h.MaxHeaderBytes < minHeaderBytes || h.MaxHeaderBytes > maxHeaderCeiling {
 		return fmt.Errorf("http.max_header_bytes must be between %d and %d", minHeaderBytes, maxHeaderCeiling)
+	}
+	return nil
+}
+
+// Bounds for the TCP settings, for the same reason as the HTTP ones.
+const (
+	minBannerBytes   = 16
+	maxBannerCeiling = 1 << 20
+	maxBannerTimeout = time.Minute
+)
+
+func (t TCPSettings) validate() error {
+	if t.MaxBannerBytes < minBannerBytes || t.MaxBannerBytes > maxBannerCeiling {
+		return fmt.Errorf("tcp.max_banner_bytes must be between %d and %d", minBannerBytes, maxBannerCeiling)
+	}
+	if t.BannerTimeout <= 0 || t.BannerTimeout.D() > maxBannerTimeout {
+		return fmt.Errorf("tcp.banner_timeout must be greater than 0 and at most %s", maxBannerTimeout)
 	}
 	return nil
 }

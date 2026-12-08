@@ -31,7 +31,24 @@
 //
 // A passive check sends nothing to the target, so it gets no Client.
 //
+// A Prober makes the two raw operations active-safe enumeration needs: it reads
+// the banner a service volunteers, and it performs a TLS handshake to read the
+// certificate and what was negotiated. It follows the same order as the HTTP
+// client (rate limit, then the engine's decision and audit record, then the
+// address check, then the connection) and shares its dialer. In addition:
+//
+//   - A Prober never hands out a connection. A banner read sends nothing and a
+//     handshake sends nothing after the handshake, so a scanner cannot write
+//     bytes of its own to a target.
+//   - It connects only to the ports in the settings (checks.ports and
+//     checks.exposed_ports), so it cannot be used to sweep ports.
+//   - Host names must be plain names or addresses; forms that systems read
+//     differently, such as "127.1", are refused rather than guessed at.
+//   - What a server sends is bounded in size and time by the settings, and a
+//     certificate that does not verify is still returned, with the reason.
+//
 // The tests in this package read its own source to make sure no second route
-// onto the network appears: one http.Transport, one net.Dialer, and one place
-// where a request is handed on, which comes after the decision.
+// onto the network appears: one http.Transport, one net.Dialer, one place where
+// a request is handed on, which comes after the decision, and one place where a
+// raw connection is opened, which comes after the rate limit and the decision.
 package transport
