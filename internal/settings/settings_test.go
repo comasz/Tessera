@@ -171,3 +171,82 @@ func TestTCPDefaultsAndPartialOverride(t *testing.T) {
 		t.Fatalf("an override of one field reset the other: %+v", s.TCP)
 	}
 }
+
+func TestNoNAT64PrefixIsDeclaredByDefault(t *testing.T) {
+	d := Default()
+	if len(d.Network.NAT64Prefixes) != 0 {
+		t.Fatalf("defaults declare %v", d.Network.NAT64Prefixes)
+	}
+	n, err := d.NAT64Prefixes()
+	if err != nil || len(n.Prefixes()) != 0 {
+		t.Fatalf("got %v, %v", n, err)
+	}
+	// An empty file, an empty section and an empty list all declare nothing.
+	for _, in := range []string{``, `{}`, `{"network":{}}`, `{"network":{"nat64_prefixes":[]}}`, `{"network":{"nat64_prefixes":null}}`} {
+		s, err := Parse(strings.NewReader(in))
+		if err != nil {
+			t.Fatalf("%q: %v", in, err)
+		}
+		if n, _ := s.NAT64Prefixes(); len(n.Prefixes()) != 0 {
+			t.Fatalf("%q declares %v", in, n)
+		}
+	}
+}
+
+func TestNAT64PrefixesAreReadFromTheFile(t *testing.T) {
+	s, err := Parse(strings.NewReader(`{"network":{"nat64_prefixes":["2001:db8:64::/96"," 2001:db8:122::/48 ","64:ff9b:1::/96"]},"rate_limit":{"burst":3}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.NAT64Prefixes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := n.String(); got != "2001:db8:64::/96, 2001:db8:122::/48, 64:ff9b:1::/96" {
+		t.Fatalf("got %s", got)
+	}
+	if s.RateLimit.Burst != 3 || s.RateLimit.GlobalPerSecond != 20 {
+		t.Fatalf("the other sections were disturbed: %+v", s.RateLimit)
+	}
+}
+
+func TestBadNAT64PrefixesAreRefusedWithTheSettingName(t *testing.T) {
+	for in, why := range map[string]string{
+		`{"network":{"nat64_prefixes":["64:ff9b::/96"]}}`:                     "well-known",
+		`{"network":{"nat64_prefixes":["fd00:64::/96"]}}`:                     "2000::/3",
+		`{"network":{"nat64_prefixes":["2001:db8:64::/80"]}}`:                 "RFC 6052",
+		`{"network":{"nat64_prefixes":["2001:db8:64::1/96"]}}`:                "did you mean",
+		`{"network":{"nat64_prefixes":["192.0.2.0/24"]}}`:                     "IPv6",
+		`{"network":{"nat64_prefixes":["2001:db8::/32","2001:db8:64::/96"]}}`: "overlaps",
+		`{"network":{"nat64_prefixes":[""]}}`:                                 "not a valid prefix",
+		`{"network":{"nat64_prefixes":"2001:db8:64::/96"}}`:                   "cannot unmarshal",
+		`{"network":{"nat64_prefix":["2001:db8:64::/96"]}}`:                   "unknown field",
+		`{"network":{"nat64_prefixes":[64]}}`:                                 "cannot unmarshal",
+	} {
+		_, err := Parse(strings.NewReader(in))
+		if err == nil {
+			t.Errorf("%s was accepted", in)
+			continue
+		}
+		if !strings.Contains(err.Error(), why) {
+			t.Errorf("%s: %q does not mention %q", in, err, why)
+		}
+		if strings.Contains(why, "unmarshal") || strings.Contains(why, "unknown") {
+			continue
+		}
+		if !strings.Contains(err.Error(), "network.nat64_prefixes") {
+			t.Errorf("%s: %q does not name the setting", in, err)
+		}
+	}
+}
+
+func TestValidateRefusesBadNAT64PrefixesSetInCode(t *testing.T) {
+	s := Default()
+	s.Network.NAT64Prefixes = []string{"fe80::/64"}
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "network.nat64_prefixes") {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := s.NAT64Prefixes(); err == nil {
+		t.Fatal("the bad list was returned")
+	}
+}

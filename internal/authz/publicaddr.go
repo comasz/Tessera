@@ -30,9 +30,11 @@ import (
 // internet and are the only addresses the project's tests and examples may
 // use, so they stay public.
 //
-// Network-specific NAT64 prefixes cannot be recognised. They are ordinary
-// global addresses that happen to embed an IPv4 address, so the address inside
-// is not looked at; only the well-known prefix is unwrapped.
+// A network-specific NAT64 prefix is an ordinary global prefix that happens to
+// embed an IPv4 address, so it cannot be recognised by looking at an address.
+// Only the well-known prefix is unwrapped on its own. The operator can declare
+// the others (see NAT64Prefixes), and an address under one is judged by the
+// IPv4 address inside it like any other NAT64 address.
 
 // block is a range of addresses that is not public, with a plain-language
 // description for the operator.
@@ -93,12 +95,16 @@ var (
 )
 
 // publicAddr reports whether a is an ordinary publicly routable unicast
-// address.
+// address, on a network that declares no NAT64 prefix of its own.
 func publicAddr(a netip.Addr) bool { return notPublicBecause(a) == "" }
 
 // notPublicBecause returns a plain-language reason a is not a public address,
-// or "" if it is one.
-func notPublicBecause(a netip.Addr) string {
+// or "" if it is one, on a network that declares no NAT64 prefix of its own.
+func notPublicBecause(a netip.Addr) string { return notPublicVia(a, NAT64Prefixes{}) }
+
+// notPublicVia is notPublicBecause for a network whose NAT64 gateways use the
+// declared prefixes: an address under one is judged by the IPv4 address inside.
+func notPublicVia(a netip.Addr, nat NAT64Prefixes) string {
 	// A zone ties an address to one network interface, so it is local by
 	// definition. This runs before Unmap, which would drop the zone.
 	if a.Zone() != "" {
@@ -111,7 +117,7 @@ func notPublicBecause(a netip.Addr) string {
 	case a.Is4():
 		return whyNotPublic4(a)
 	}
-	return whyNotPublic6(a)
+	return whyNotPublic6(a, nat)
 }
 
 func whyNotPublic4(a netip.Addr) string {
@@ -123,10 +129,23 @@ func whyNotPublic4(a netip.Addr) string {
 	return ""
 }
 
-func whyNotPublic6(a netip.Addr) string {
+func whyNotPublic6(a netip.Addr, nat NAT64Prefixes) string {
 	if v4, form, ok := embeddedIPv4(a); ok {
 		if why := whyNotPublic4(v4); why != "" {
 			return fmt.Sprintf("the %s form of %s, which is %s", form, v4, why)
+		}
+		return ""
+	}
+	// This comes before the tables below, but a declared prefix cannot overlap
+	// any block they refuse (ParseNAT64Prefixes sees to that), except the
+	// local-use block 64:ff9b:1::/48 that the operator opted into by hand.
+	if p, ok := nat.match(a); ok {
+		v4, wellFormed := nat64Unwrap(p, a)
+		if !wellFormed {
+			return fmt.Sprintf("inside the NAT64 prefix %s but not an address a gateway produces (bits that must be zero are set), so the IPv4 address it leads to is unknown", p)
+		}
+		if why := whyNotPublic4(v4); why != "" {
+			return fmt.Sprintf("the NAT64 form (prefix %s) of %s, which is %s", p, v4, why)
 		}
 		return ""
 	}

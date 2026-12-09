@@ -53,7 +53,7 @@ Each check declares its tier, reads only what the enforced transport returned, a
 
 ## Settings
 
-Every rate limit, timeout, port list, tier default and threshold lives in one settings file with documented defaults. Secrets (vulnerability-feed and AI keys) come only from the environment.
+Every rate limit, timeout, port list, NAT64 prefix list, tier default and threshold lives in one settings file with documented defaults. Secrets (vulnerability-feed and AI keys) come only from the environment.
 
 ## Build phases
 

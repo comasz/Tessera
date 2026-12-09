@@ -135,7 +135,11 @@ func newEnv(t testing.TB, scope []string, warrantTier authz.Tier, opts ...envOpt
 	if cfg.sink != nil {
 		sink = cfg.sink
 	}
-	engine, err := authz.NewEngine(e.store, authz.NewAuditLog(sink), lim)
+	nat64, err := cfg.settings.NAT64Prefixes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := authz.NewEngine(e.store, authz.NewAuditLog(sink), lim, authz.WithNAT64Prefixes(nat64))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,6 +2,7 @@ package authz
 
 import (
 	"errors"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -207,5 +208,99 @@ func TestCheckResolvedStillRefusesWhenTheRefusalCannotBeRecorded(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "could not be recorded") {
 		t.Fatalf("the operator is not told the refusal went unrecorded: %v", err)
+	}
+}
+
+// natEngine is resolvedEngine with a NAT64 prefix declared, or none.
+func natEngine(t *testing.T, scope []string, prefixes ...string) (*Engine, *MemorySink, time.Time) {
+	t.Helper()
+	st := NewMemoryStore(DefaultLimits())
+	w := sampleWarrant("w-1")
+	w.Scope = scope
+	w.Tier = TierActiveSafe
+	if err := st.Put(w); err != nil {
+		t.Fatal(err)
+	}
+	sink := &MemorySink{}
+	e, err := NewEngine(st, NewAuditLog(sink), DefaultLimits(), WithNAT64Prefixes(mustNAT64(t, prefixes...)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e, sink, w.NotBefore.Add(time.Hour)
+}
+
+func TestTheEngineJudgesDeclaredPrefixesWhenItRechecksAnAnswer(t *testing.T) {
+	e, sink, now := natEngine(t, []string{"app.example.com"}, "2001:db8:64::/96")
+	req := Request{WarrantID: "w-1", RunID: "run-1", Host: "app.example.com", Tier: TierActiveSafe, Detail: "GET https://app.example.com/"}
+
+	// A public address behind the gateway is fine, and writes nothing.
+	if err := e.CheckResolved(req, addrs(t, "192.0.2.10", "2001:db8:64::c000:20a"), now); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(sink.Records()); n != 0 {
+		t.Fatalf("an allowed re-check wrote %d records", n)
+	}
+
+	// The cloud metadata address behind it is refused, and recorded with the
+	// reason and the prefix.
+	err := e.CheckResolved(req, addrs(t, "192.0.2.10", "2001:db8:64::a9fe:a9fe"), now)
+	if !errors.Is(err, ErrAddressNotPermitted) {
+		t.Fatalf("got %v", err)
+	}
+	recs := sink.Records()
+	if len(recs) != 1 {
+		t.Fatalf("got %d records, want 1", len(recs))
+	}
+	r := recs[0].Entry
+	if r.Action != ActionDNSRecheck || r.Outcome != OutcomeRefused || r.WarrantID != "w-1" {
+		t.Fatalf("not a recorded refusal: %+v", r)
+	}
+	for _, want := range []string{"2001:db8:64::a9fe:a9fe", "NAT64", "2001:db8:64::/96", "169.254.169.254", "link-local"} {
+		if !strings.Contains(r.Reason, want) {
+			t.Errorf("the audit reason %q lacks %q", r.Reason, want)
+		}
+	}
+}
+
+// The same answer on an engine that was never told about the prefix is
+// permitted: the declaration is what makes the difference, so an engine built
+// without it must be noticed by whoever wires it (the transport does).
+func TestAnEngineWithoutTheDeclarationTreatsThePrefixAsOrdinary(t *testing.T) {
+	e, _, now := natEngine(t, []string{"app.example.com"})
+	req := Request{WarrantID: "w-1", Host: "app.example.com", Tier: TierActiveSafe}
+	if err := e.CheckResolved(req, addrs(t, "2001:db8:64::a9fe:a9fe"), now); err != nil {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestTheEngineAppliesTheBroaderRangeRuleToDeclaredPrefixes(t *testing.T) {
+	e, sink, now := natEngine(t, []string{"app.example.com", "2001:db8::/32"}, "2001:db8:64::/96")
+	req := Request{WarrantID: "w-1", Host: "app.example.com", Tier: TierActiveSafe}
+	if err := e.CheckResolved(req, addrs(t, "2001:db8:64::a00:1"), now); !errors.Is(err, ErrAddressNotPermitted) {
+		t.Fatalf("the whole allocation vouched for a private address behind the gateway: %v", err)
+	}
+	if err := e.CheckResolved(req, addrs(t, "2001:db8::10", "2001:db8:64::c000:20a"), now); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(sink.Records()); n != 1 {
+		t.Fatalf("got %d records, want 1", n)
+	}
+}
+
+func TestTheEngineReportsItsPrefixes(t *testing.T) {
+	e, _, _ := natEngine(t, []string{"app.example.com"}, "2001:db8:64::/96", "2001:db8:122::/48")
+	got := e.NAT64Prefixes()
+	if !got.Equal(mustNAT64(t, "2001:db8:122::/48", "2001:db8:64::/96")) {
+		t.Fatalf("got %v", got)
+	}
+	// What the caller gets back cannot be used to change the engine's list.
+	got.Prefixes()[0] = netip.MustParsePrefix("2001:db8::/32")
+	if g := e.NAT64Prefixes().String(); g != "2001:db8:64::/96, 2001:db8:122::/48" {
+		t.Fatalf("a caller changed the engine's prefixes: %s", g)
+	}
+
+	plain, _ := NewEngine(NewMemoryStore(DefaultLimits()), NewAuditLog(&MemorySink{}), DefaultLimits())
+	if n := plain.NAT64Prefixes(); len(n.Prefixes()) != 0 || !n.Equal(NAT64Prefixes{}) {
+		t.Fatalf("an engine built without the option declares %v", n)
 	}
 }
