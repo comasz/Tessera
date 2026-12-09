@@ -192,12 +192,10 @@ func isServer(dir string) bool {
 	return false
 }
 
-// watched is every package whose identifiers the checker looks for. A dot
-// import of one would hide them, so it is refused.
-func watched(importPath string) bool {
-	return serverOnly[importPath] || outboundIdents[importPath] != nil || neverIdents[importPath] != nil ||
-		importPath == "syscall"
-}
+// watched are the packages whose identifiers the checker looks for: every key
+// of outboundIdents and neverIdents, and syscall. A dot import of one would hide
+// them, so it is refused.
+var watched = set("net/http", "net", "crypto/tls", "os", "syscall")
 
 // checkFile returns violations for one parsed file in package directory dir.
 func checkFile(fset *token.FileSet, f *ast.File, dir string) []string {
@@ -224,7 +222,7 @@ func checkFile(fset *token.FileSet, f *ast.File, dir string) []string {
 		if why, never := neverImports[importPath]; never {
 			add(imp.Pos(), "import %q is not allowed anywhere: %s", importPath, why)
 		}
-		if name == "." && watched(importPath) {
+		if name == "." && watched[importPath] {
 			add(imp.Pos(), "dot import of %q hides which of its identifiers are used; import it by name", importPath)
 		}
 		if unscanned(importPath) {

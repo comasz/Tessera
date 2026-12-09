@@ -52,11 +52,11 @@ func TestRun(t *testing.T) {
 			"package api\nimport \"net/http\"\nvar _ http.Handler\n"), nil},
 		{"api may not dial out", one("internal/api/s.go",
 			"package api\nimport \"net/http\"\nvar _ = http.DefaultClient\n"), []string{"http.DefaultClient"}},
-		{"net/smtp", one("internal/enum/e.go", "package enum\nimport _ \"net/smtp\"\n"), []string{"is only allowed in internal/transport"}},
-		{"net/rpc", one("internal/enum/e.go", "package enum\nimport _ \"net/rpc\"\n"), []string{"is only allowed in internal/transport"}},
-		{"net/textproto", one("internal/enum/e.go", "package enum\nimport _ \"net/textproto\"\n"), []string{"is only allowed in internal/transport"}},
-		{"net/http/httptrace", one("internal/enum/e.go", "package enum\nimport _ \"net/http/httptrace\"\n"), []string{"is only allowed in internal/transport"}},
-		{"x/net/proxy", one("internal/enum/e.go", "package enum\nimport _ \"golang.org/x/net/proxy\"\n"), []string{"is only allowed in internal/transport"}},
+		{"net/smtp", one("internal/enum/e.go", "package enum\nimport _ \"net/smtp\"\n"), []string{`"net/smtp" is only allowed in internal/transport`}},
+		{"net/rpc", one("internal/enum/e.go", "package enum\nimport _ \"net/rpc\"\n"), []string{`"net/rpc" is only allowed in internal/transport`}},
+		{"net/textproto", one("internal/enum/e.go", "package enum\nimport _ \"net/textproto\"\n"), []string{`"net/textproto" is only allowed in internal/transport`}},
+		{"net/http/httptrace", one("internal/enum/e.go", "package enum\nimport _ \"net/http/httptrace\"\n"), []string{`"net/http/httptrace" is only allowed in internal/transport`}},
+		{"x/net/proxy", one("internal/enum/e.go", "package enum\nimport _ \"golang.org/x/net/proxy\"\n"), []string{`"golang.org/x/net/proxy" is only allowed in internal/transport`}},
 		{"transport may use the dialing imports", one("internal/transport/t.go",
 			"package transport\nimport (\n\t_ \"net/smtp\"\n\t_ \"net/rpc\"\n\t_ \"net/textproto\"\n\t_ \"net/http/httptrace\"\n\t_ \"net/http/httputil\"\n)\n"), nil},
 		{"the server package may not use the dialing imports", one("internal/api/s.go",
@@ -195,6 +195,10 @@ func TestRun(t *testing.T) {
 			"package main\nimport \"syscall\"\nvar _ = []syscall.Signal{syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGQUIT}\n"), nil},
 		{"a name that only starts with SIG is not a signal", one("internal/enum/e.go",
 			"package enum\nimport \"syscall\"\nvar _ = syscall.SIGsocket\n"), []string{"syscall.SIGsocket"}},
+		{"error numbers are not signals", one("internal/enum/e.go",
+			"package enum\nimport \"syscall\"\nvar _ = syscall.ECONNREFUSED\nvar _ = syscall.EPOLLIN\n"), []string{"syscall.ECONNREFUSED", "syscall.EPOLLIN"}},
+		{"socket constants are not signals", one("internal/enum/e.go",
+			"package enum\nimport \"syscall\"\nvar _ = syscall.AF_INET\n"), []string{"syscall.AF_INET"}},
 		{"a bare SIG prefix is not a signal", one("internal/enum/e.go",
 			"package enum\nimport \"syscall\"\nvar _ = syscall.SIG\n"), []string{"syscall.SIG"}},
 		{"transport may use syscall sockets", one("internal/transport/t.go",
@@ -278,6 +282,14 @@ func TestRun(t *testing.T) {
 			"package x\nimport \"net/http\"\nvar _ = http.Get\n"), nil},
 		{"Go code in frontend is compiled with the module, so it is scanned", one("frontend/dial/d.go",
 			"package dial\nimport \"net\"\nvar _ = net.Dial\n"), []string{`"net"`, "net.Dial"}},
+		{"a directory that only starts like a skipped one is scanned: .github", one(".github/tools/f.go",
+			"package x\nimport \"net/http\"\nvar _ = http.Get\n"), []string{"net/http"}},
+		{"a directory that only starts like a skipped one is scanned: vendored", one("vendored/f.go",
+			"package x\nimport \"net/http\"\nvar _ = http.Get\n"), []string{"net/http"}},
+		{"a directory that only starts like a skipped one is scanned: node_modules2", one("node_modules2/f.go",
+			"package x\nimport \"net/http\"\nvar _ = http.Get\n"), []string{"net/http"}},
+		{"a directory that only starts like a skipped one is scanned: frontend/outside", one("frontend/outside/f.go",
+			"package x\nimport \"net/http\"\nvar _ = http.Get\n"), []string{"net/http"}},
 		{"version control is not scanned", one(".git/x/f.go",
 			"package x\nimport \"net/http\"\nvar _ = http.Get\n"), nil},
 		{"frontend/.next is not scanned", one("frontend/.next/x/f.go",
@@ -457,5 +469,37 @@ func TestEveryListedImportIsRefused(t *testing.T) {
 		if !strings.Contains(got, "n"+ext) {
 			t.Errorf("a %s file is not refused, got:\n%s", ext, got)
 		}
+	}
+}
+
+func TestADotImportOfAWatchedPackageIsRefused(t *testing.T) {
+	for _, path := range []string{"net/http", "net", "crypto/tls", "os", "syscall"} {
+		src := "package enum\nimport . \"" + path + "\"\n"
+		if got := scan(t, one("internal/enum/e.go", src)); !strings.Contains(got, "dot import") {
+			t.Errorf("a dot import of %s is not refused, got:\n%s", path, got)
+		}
+	}
+}
+
+func TestEveryPackageWithListedNamesIsWatched(t *testing.T) {
+	// A package that the tables look into must also be protected from a dot
+	// import, which would make its names invisible to them.
+	for path := range outboundIdents {
+		if !watched[path] {
+			t.Errorf("%s has refused names but is not in watched", path)
+		}
+	}
+	for path := range neverIdents {
+		if !watched[path] {
+			t.Errorf("%s has refused names but is not in watched", path)
+		}
+	}
+	for path := range serverOnly {
+		if !watched[path] {
+			t.Errorf("%s is limited to server packages but is not in watched", path)
+		}
+	}
+	if !watched["syscall"] {
+		t.Error("syscall is limited to signals outside transport but is not in watched")
 	}
 }
