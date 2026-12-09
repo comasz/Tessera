@@ -23,6 +23,17 @@ linters:
               desc: outbound HTTP must go through internal/transport
             - pkg: net/http/httputil
               desc: outbound HTTP must go through internal/transport
+        no-other-programs:
+          # Nothing starts another program or loads a plugin: its network traffic
+          # would not pass the transport. Not even the transport may.
+          files:
+            - "$all"
+            - "!$test"
+          deny:
+            - pkg: os/exec
+              desc: starting programs would bypass internal/transport
+            - pkg: plugin
+              desc: loading plugins would bypass internal/transport
 formatters:
   enable:
     - gofmt
