@@ -41,6 +41,8 @@ func (d *Duration) UnmarshalText(b []byte) error {
 type Settings struct {
 	// Scope bounds how broad a warrant scope entry may be.
 	Scope ScopeSettings `json:"scope"`
+	// Network describes the network Tessera runs on.
+	Network NetworkSettings `json:"network"`
 	// RateLimit throttles outbound requests so a target is never flooded.
 	RateLimit RateLimitSettings `json:"rate_limit"`
 	// Timeouts bound every outbound operation.
@@ -59,6 +61,24 @@ type ScopeSettings struct {
 	MinIPv4Prefix int `json:"min_ipv4_prefix"`
 	// MinIPv6Prefix is the shortest IPv6 CIDR prefix allowed (default 32).
 	MinIPv6Prefix int `json:"min_ipv6_prefix"`
+}
+
+// NetworkSettings describe the network Tessera runs on.
+type NetworkSettings struct {
+	// NAT64Prefixes lists the NAT64 prefixes the network's gateways use, written
+	// as IPv6 prefixes of an RFC 6052 length (/32, /40, /48, /56, /64 or /96),
+	// such as "2001:db8:64::/96". The default is none, and only the well-known
+	// prefix 64:ff9b::/96 is recognised.
+	//
+	// List them if the network reaches IPv4 through a NAT64 gateway with a
+	// prefix of its own. An address under a listed prefix is then judged by the
+	// IPv4 address inside it, so a name in scope cannot lead the scanner to a
+	// private or reserved address through the gateway. Listing a prefix only
+	// makes the check stricter, with one exception: 64:ff9b:1::/48, the space
+	// for NAT64 inside one network, is refused until a prefix inside it is
+	// listed. A prefix must lie in 2000::/3 or 64:ff9b:1::/48, may not overlap
+	// another listed prefix, and at most 16 may be listed.
+	NAT64Prefixes []string `json:"nat64_prefixes"`
 }
 
 // RateLimitSettings are request-rate ceilings.
@@ -209,6 +229,9 @@ func (s Settings) Validate() error {
 	if s.Scope.MinIPv6Prefix < 1 || s.Scope.MinIPv6Prefix > 128 {
 		return errors.New("scope.min_ipv6_prefix must be between 1 and 128")
 	}
+	if _, err := authz.ParseNAT64Prefixes(s.Network.NAT64Prefixes); err != nil {
+		return fmt.Errorf("network.nat64_prefixes: %w", err)
+	}
 	rl := s.RateLimit
 	switch {
 	case math.IsNaN(rl.GlobalPerSecond) || math.IsInf(rl.GlobalPerSecond, 0) ||
@@ -324,6 +347,13 @@ func checkPorts(name string, ports []int) error {
 // AuthzLimits returns the scope limits for authz.
 func (s Settings) AuthzLimits() authz.Limits {
 	return authz.Limits{MinIPv4Prefix: s.Scope.MinIPv4Prefix, MinIPv6Prefix: s.Scope.MinIPv6Prefix}
+}
+
+// NAT64Prefixes returns the NAT64 prefixes the settings declare. The engine must
+// be built with them (authz.WithNAT64Prefixes) for them to count, and the
+// transport refuses an engine that was not.
+func (s Settings) NAT64Prefixes() (authz.NAT64Prefixes, error) {
+	return authz.ParseNAT64Prefixes(s.Network.NAT64Prefixes)
 }
 
 // DefaultTier returns the validated default tier.

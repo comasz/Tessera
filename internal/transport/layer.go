@@ -73,6 +73,17 @@ func New(cfg Config) (*Layer, error) {
 	if err := cfg.Settings.Validate(); err != nil {
 		return nil, fmt.Errorf("transport: the settings are not usable: %w", err)
 	}
+	// The settings and the engine must agree about the network's NAT64 prefixes.
+	// An engine that does not know them would judge an address behind the
+	// operator's own gateway as an ordinary one, so the layer will not run on it.
+	declared, err := cfg.Settings.NAT64Prefixes()
+	if err != nil {
+		return nil, fmt.Errorf("transport: the settings are not usable: %w", err)
+	}
+	if built := cfg.Engine.NAT64Prefixes(); !built.Equal(declared) {
+		return nil, fmt.Errorf("transport: the settings declare these NAT64 prefixes: %s, but the authorization engine was built with: %s. "+
+			"Build the engine with the same list (authz.WithNAT64Prefixes), or an address behind the gateway would not be judged by the IPv4 address inside it", declared, built)
+	}
 	lim, err := newLimiter(cfg.Settings.RateLimit, realClock())
 	if err != nil {
 		return nil, fmt.Errorf("transport: the settings are not usable: %w", err)
