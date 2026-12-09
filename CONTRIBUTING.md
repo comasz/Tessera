@@ -32,6 +32,7 @@ Every commit must carry a Developer Certificate of Origin sign-off, certifying t
 - [ ] Commits are signed off (`git commit -s`).
 - [ ] `task test`, `task lint`, `task check-secrets`, `task check-licences`, `task check-data` and `task check-scope` pass.
 - [ ] No outbound network call was added outside the `transport` package.
+- [ ] A new Go dependency has a compatible licence and, outside `transport`, has been reviewed so it cannot open connections (see `check-scope` in [docs/03-dev-tooling.md](docs/03-dev-tooling.md)).
 - [ ] No keys, real domains, real IPs or scan results anywhere, including tests and commit messages.
 - [ ] New checks declare their tier; new settings have documented defaults.
 
