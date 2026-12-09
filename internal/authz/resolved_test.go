@@ -350,6 +350,11 @@ func TestARangeBroaderThanATranslationPrefixDoesNotVouchForWhatIsInsideIt(t *tes
 		{"the allocation, 6to4", []string{"2002::/15"}, "2002:7f00:1::1", false},
 		{"a short range, 6to4", []string{"2000::/3"}, "2002:a00:1::1", false},
 		{"a short range, an ordinary address", []string{"2000::/3"}, "2001:db8::10", true},
+		// A range somewhere else, however narrow, says nothing about the prefix.
+		{"a narrow range elsewhere, declared prefix", []string{"2001:db8::/32", "2001:db8:99::/120"}, "2001:db8:64::a00:1", false},
+		{"a narrow IPv6 range elsewhere, 6to4", []string{"2000::/3", "2001:db8:99::/120"}, "2002:7f00:1::1", false},
+		{"a narrow IPv4 range elsewhere, 6to4", []string{"2000::/3", "198.18.0.0/24"}, "2002:7f00:1::1", false},
+		{"a single address elsewhere", []string{"2001:db8::/32", "2001:db8:99::1"}, "2001:db8:64::a00:1", false},
 		// Naming the translation prefix, or something inside it, still names it.
 		{"the well-known prefix, named", []string{"64:ff9b::/96"}, "64:ff9b::7f00:1", true},
 		{"the 6to4 prefix, named", []string{"2002::/16"}, "2002:7f00:1::1", true},

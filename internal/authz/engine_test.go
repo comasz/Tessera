@@ -287,13 +287,14 @@ func TestTheEngineAppliesTheBroaderRangeRuleToDeclaredPrefixes(t *testing.T) {
 	}
 }
 
-func TestTheEngineReportsItsPrefixesAsACopy(t *testing.T) {
+func TestTheEngineReportsItsPrefixes(t *testing.T) {
 	e, _, _ := natEngine(t, []string{"app.example.com"}, "2001:db8:64::/96", "2001:db8:122::/48")
 	got := e.NAT64Prefixes()
 	if !got.Equal(mustNAT64(t, "2001:db8:122::/48", "2001:db8:64::/96")) {
 		t.Fatalf("got %v", got)
 	}
-	got.Prefixes()[0] = netip.MustParsePrefix("2001:db8::/32") // a copy of a copy
+	// What the caller gets back cannot be used to change the engine's list.
+	got.Prefixes()[0] = netip.MustParsePrefix("2001:db8::/32")
 	if g := e.NAT64Prefixes().String(); g != "2001:db8:64::/96, 2001:db8:122::/48" {
 		t.Fatalf("a caller changed the engine's prefixes: %s", g)
 	}

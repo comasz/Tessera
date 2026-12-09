@@ -61,9 +61,8 @@ func NewEngine(store Store, audit *AuditLog, lim Limits, opts ...EngineOption) (
 
 // NAT64Prefixes returns the NAT64 prefixes the engine was built with, so that
 // the code that wires an engine to the settings can check that the two agree.
-func (e *Engine) NAT64Prefixes() NAT64Prefixes {
-	return NAT64Prefixes{list: e.nat64.Prefixes()}
-}
+// The list cannot be changed once built, so sharing it is safe.
+func (e *Engine) NAT64Prefixes() NAT64Prefixes { return e.nat64 }
 
 // Decide returns nil only if the request is permitted. The decision is written
 // to the audit log first; if that write fails the request is refused, so no

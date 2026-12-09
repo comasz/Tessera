@@ -405,3 +405,24 @@ func TestTranslationNamesTheCoveringPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestWithinNeedsTheWholePrefixInsideNotJustItsStart(t *testing.T) {
+	outer := netip.MustParsePrefix("64:ff9b:1::/48")
+	for _, tc := range []struct {
+		p    string
+		want bool
+	}{
+		{"64:ff9b:1::/48", true},
+		{"64:ff9b:1::/64", true},
+		{"64:ff9b:1:ffff::/64", true},
+		{"64:ff9b:1::/32", false}, // starts inside, but reaches far outside
+		{"64:ff9b:1::/40", false},
+		{"64:ff9b:2::/48", false},
+		{"64:ff9b::/48", false},
+		{"2001:db8::/32", false},
+	} {
+		if got := within(netip.MustParsePrefix(tc.p), outer); got != tc.want {
+			t.Errorf("within(%s, %s) = %v, want %v", tc.p, outer, got, tc.want)
+		}
+	}
+}
