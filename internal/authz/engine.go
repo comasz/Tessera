@@ -32,14 +32,37 @@ type Engine struct {
 	store Store
 	audit *AuditLog
 	lim   Limits
+	nat64 NAT64Prefixes
+}
+
+// EngineOption changes how an engine is built.
+type EngineOption func(*Engine)
+
+// WithNAT64Prefixes tells the engine which NAT64 prefixes the operator's
+// network uses, so that an address under one is judged by the IPv4 address
+// inside it when a host's DNS answer is re-checked. Without it only the
+// well-known prefix 64:ff9b::/96 is recognised. The prefixes come from the
+// settings file; see ParseNAT64Prefixes.
+func WithNAT64Prefixes(p NAT64Prefixes) EngineOption {
+	return func(e *Engine) { e.nat64 = p }
 }
 
 // NewEngine builds an engine. Both the store and the audit log are required.
-func NewEngine(store Store, audit *AuditLog, lim Limits) (*Engine, error) {
+func NewEngine(store Store, audit *AuditLog, lim Limits, opts ...EngineOption) (*Engine, error) {
 	if store == nil || audit == nil {
 		return nil, errors.New("an engine needs both a warrant store and an audit log")
 	}
-	return &Engine{store: store, audit: audit, lim: lim}, nil
+	e := &Engine{store: store, audit: audit, lim: lim}
+	for _, o := range opts {
+		o(e)
+	}
+	return e, nil
+}
+
+// NAT64Prefixes returns the NAT64 prefixes the engine was built with, so that
+// the code that wires an engine to the settings can check that the two agree.
+func (e *Engine) NAT64Prefixes() NAT64Prefixes {
+	return NAT64Prefixes{list: e.nat64.Prefixes()}
 }
 
 // Decide returns nil only if the request is permitted. The decision is written
@@ -115,7 +138,7 @@ func (e *Engine) evaluateResolved(req Request, addrs []netip.Addr, now time.Time
 	if !g.scope.Contains(req.Host) {
 		return fmt.Errorf("warrant %s: %w", req.WarrantID, ErrOutOfScope)
 	}
-	if err := g.scope.CheckResolved(req.Host, addrs); err != nil {
+	if err := g.scope.CheckResolved(req.Host, addrs, e.nat64); err != nil {
 		return fmt.Errorf("warrant %s: %w", req.WarrantID, err)
 	}
 	return nil

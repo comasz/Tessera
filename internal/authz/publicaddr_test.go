@@ -337,3 +337,182 @@ func FuzzPublicAddr(f *testing.F) {
 		}
 	})
 }
+
+// Addresses under a declared prefix are as public as the IPv4 address inside.
+func TestDeclaredPrefixesFollowTheIPv4AddressInside(t *testing.T) {
+	r := rand.New(rand.NewSource(20261210)) //nolint:gosec // a repeatable test sequence, not a secret
+	for _, prefix := range nat64Examples {
+		n := mustNAT64(t, prefix)
+		// Every reserved block, edge to edge, and the documentation ranges.
+		var v4s []netip.Addr
+		for _, s := range reserved4 {
+			v4s = append(v4s, samples(netip.MustParsePrefix(s))...)
+		}
+		for _, s := range documentation[:3] {
+			v4s = append(v4s, samples(netip.MustParsePrefix(s))...)
+		}
+		for range 2000 {
+			var b [4]byte
+			binary.BigEndian.PutUint32(b[:], r.Uint32())
+			v4s = append(v4s, netip.AddrFrom4(b))
+		}
+		for _, v4 := range v4s {
+			a := translated(prefix, v4.String())
+			want := !inAny(v4, reserved4)
+			if got := notPublicVia(a, n) == ""; got != want {
+				t.Fatalf("%s (%s under %s): public = %v, want %v (%s)", a, v4, prefix, got, want, notPublicVia(a, n))
+			}
+		}
+	}
+}
+
+// With nothing declared, the prefixes of a network are ordinary addresses, and
+// declaring them only ever makes the answer stricter, except for the space RFC
+// 8215 sets aside for use inside one network, which the operator opens by hand.
+func TestDeclaringAPrefixOnlyMakesTheCheckStricter(t *testing.T) {
+	r := rand.New(rand.NewSource(20261211)) //nolint:gosec // a repeatable test sequence, not a secret
+	for _, prefix := range nat64Examples {
+		p := netip.MustParsePrefix(prefix)
+		n := mustNAT64(t, prefix)
+		local := localNAT64.Contains(p.Addr())
+		for range 3000 {
+			// An address anywhere under the prefix, whether or not it is one a
+			// gateway would produce.
+			b := p.Addr().As16()
+			_, _ = r.Read(b[p.Bits()/8:])
+			a := netip.AddrFrom16(b)
+			if !p.Contains(a) {
+				t.Fatalf("%s is not under %s", a, p)
+			}
+			declaredPublic := notPublicVia(a, n) == ""
+			if local {
+				if publicAddr(a) {
+					t.Fatalf("%s, in the local-use block, is public with nothing declared", a)
+				}
+				continue
+			}
+			if declaredPublic && !publicAddr(a) {
+				t.Fatalf("declaring %s made %s public (%s)", prefix, a, notPublicBecause(a))
+			}
+		}
+	}
+}
+
+// Declaring a prefix opens only that prefix. Anything else in the local-use
+// block stays refused.
+func TestOnlyTheDeclaredPartOfTheLocalUseBlockIsOpened(t *testing.T) {
+	r := rand.New(rand.NewSource(20261212)) //nolint:gosec // a repeatable test sequence, not a secret
+	n := mustNAT64(t, "64:ff9b:1:1::/64")
+	p := netip.MustParsePrefix("64:ff9b:1:1::/64")
+	for range 5000 {
+		b := localNAT64.Addr().As16()
+		_, _ = r.Read(b[6:])
+		a := netip.AddrFrom16(b)
+		if !p.Contains(a) && notPublicVia(a, n) == "" {
+			t.Fatalf("%s, outside the declared prefix, counted as public", a)
+		}
+	}
+	for _, s := range []string{"64:ff9b:1::c000:20a", "64:ff9b:1:0::c000:20a", "64:ff9b:1:2:0:c0:2:2100", "64:ff9b:1:1:ffff:ffff:ffff:ffff"} {
+		if notPublicVia(netip.MustParseAddr(s), n) == "" {
+			t.Errorf("%s counted as public", s)
+		}
+	}
+}
+
+func TestDeclaredPrefixesLeaveEveryOtherAddressAlone(t *testing.T) {
+	r := rand.New(rand.NewSource(20261213)) //nolint:gosec // a repeatable test sequence, not a secret
+	n := mustNAT64(t, "2001:db8:64::/96", "2001:db8:122::/48", "2001:db8:222:344::/64", "64:ff9b:1::/96")
+	for range 20000 {
+		var b [16]byte
+		_, _ = r.Read(b[:])
+		switch r.Intn(4) { // push some of them into the spaces worth probing
+		case 0:
+			copy(b[:], []byte{0x20, 0x01, 0x0d, 0xb8, 0x00, 0x60 + b[6]&7})
+		case 1:
+			copy(b[:], []byte{0x00, 0x64, 0xff, 0x9b, 0x00, b[6] % 3})
+		case 2:
+			b[0] = 0x20 | b[0]&0x1f
+		}
+		a := netip.AddrFrom16(b)
+		if _, under := n.match(a); under {
+			continue
+		}
+		if notPublicVia(a, n) != notPublicBecause(a) {
+			t.Fatalf("%s: %q with the prefixes, %q without", a, notPublicVia(a, n), notPublicBecause(a))
+		}
+	}
+	// IPv4, mapped and zoned addresses are never under an IPv6 prefix.
+	for _, s := range []string{"192.0.2.1", "10.0.0.1", "::ffff:10.0.0.1", "::ffff:192.0.2.1", "fe80::1%eth0", "2001:db8:64::a00:1%eth0"} {
+		a := netip.MustParseAddr(s)
+		if notPublicVia(a, n) != notPublicBecause(a) && a.Zone() == "" {
+			t.Errorf("%s changed", s)
+		}
+		if a.Zone() != "" && notPublicVia(a, n) == "" {
+			t.Errorf("%s, a zoned address, counted as public", s)
+		}
+	}
+}
+
+func TestTheReasonNamesTheDeclaredPrefix(t *testing.T) {
+	n := mustNAT64(t, "2001:db8:64::/96", "2001:db8:122:344::/64")
+	cases := []struct {
+		addr string
+		want []string
+	}{
+		{"2001:db8:64::a9fe:a9fe", []string{"NAT64", "2001:db8:64::/96", "169.254.169.254", "link-local"}},
+		{"2001:db8:64::7f00:1", []string{"127.0.0.1", "loopback"}},
+		{"2001:db8:122:344:7f:0:100:0", []string{"2001:db8:122:344::/64", "127.0.0.1", "loopback"}},
+		{"2001:db8:122:344:ff7f:0:100:0", []string{"2001:db8:122:344::/64", "must be zero"}},
+	}
+	for _, c := range cases {
+		why := notPublicVia(netip.MustParseAddr(c.addr), n)
+		for _, w := range c.want {
+			if !strings.Contains(why, w) {
+				t.Errorf("%s: reason %q lacks %q", c.addr, why, w)
+			}
+		}
+	}
+}
+
+func FuzzPublicAddrWithDeclaredPrefixes(f *testing.F) {
+	n := mustNAT64(f, "2001:db8:64::/96", "2001:db8:122::/48", "2001:db8:222:344::/64", "64:ff9b:1::/96", "2001:db8:300::/40")
+	for _, s := range []string{
+		"2001:db8:64::a00:1", "2001:db8:64::c000:20a", "2001:db8:122:0:a:0:100:0", "2001:db8:222:344:7f:0:100:0",
+		"64:ff9b:1::7f00:1", "64:ff9b:1::c000:201", "2001:db8:300::", "2001:db8:1::1", "192.0.2.1", "fe80::1%eth0",
+	} {
+		f.Add(netip.MustParseAddr(s).String())
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			return
+		}
+		got := notPublicVia(a, n) == "" // must not panic whatever the input
+		if a.Zone() != "" {
+			if got {
+				t.Fatalf("%s: a zoned address counted as public", a)
+			}
+			return
+		}
+		u := a.Unmap()
+		if (notPublicVia(u, n) == "") != got {
+			t.Fatalf("%s and its unmapped form %s disagree", a, u)
+		}
+		p, under := n.match(u)
+		if !under {
+			if got != publicAddr(a) {
+				t.Fatalf("%s is under no declared prefix, yet declaring prefixes changed the verdict", a)
+			}
+			return
+		}
+		// Under a declared prefix the verdict is the IPv4 address inside, and an
+		// address that is not in the form a gateway produces is never public.
+		v4, wellFormed := nat64Unwrap(p, u)
+		if got && (!wellFormed || inAny(v4, reserved4)) {
+			t.Fatalf("%s, under %s, counted as public (inside: %s, well formed: %v)", a, p, v4, wellFormed)
+		}
+		if !got && wellFormed && !inAny(v4, reserved4) {
+			t.Fatalf("%s, under %s, was refused though the address inside, %s, is public: %s", a, p, v4, notPublicVia(a, n))
+		}
+	})
+}
