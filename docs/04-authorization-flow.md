@@ -57,14 +57,38 @@ A host name in scope vouches only for addresses that are publicly routable. Any 
 
 - **IPv4.** Refused: "this network" (`0.0.0.0/8`), private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), shared address space (`100.64.0.0/10`), loopback, link-local (which holds cloud metadata services), the IETF protocol block (`192.0.0.0/24`), the retired 6to4 relay block (`192.88.99.0/24`), benchmarking (`198.18.0.0/15`), multicast and the reserved class E block (`240.0.0.0/4`, which holds the broadcast address).
 - **IPv6.** Only `2000::/3`, the space assigned for public use, counts. Anything outside it is refused, whatever it looks like: loopback, unspecified, IPv4-compatible and discard-only addresses, unique local, link-local, multicast and space nobody has been given. Inside it, `2001::/23` is refused too (Teredo, benchmarking and other protocol assignments).
-- **Addresses that carry an IPv4 address.** A NAT64 address (`64:ff9b::/96`) and a 6to4 address (`2002::/16`) are judged by the IPv4 address inside them, because that is where the traffic ends up. `64:ff9b::a9fe:a9fe` is the cloud metadata address reached through a gateway and is refused. The same form of a public address is fine, so a scanner on an IPv6-only network with DNS64 still reaches public targets.
+- **Addresses that carry an IPv4 address.** A NAT64 address (`64:ff9b::/96`), a 6to4 address (`2002::/16`) and an address under a NAT64 prefix the operator declared (see below) are judged by the IPv4 address inside them, because that is where the traffic ends up. `64:ff9b::a9fe:a9fe` is the cloud metadata address reached through a gateway and is refused. The same form of a public address is fine, so a scanner on an IPv6-only network with DNS64 still reaches public targets.
 - **Documentation ranges.** `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` and `2001:db8::/32` stay public on purpose. They are not routed on the internet, and they are the only addresses examples and tests may use.
 
 Naming an address in the warrant permits exactly that address. A warrant that names `127.0.0.1` does not permit a NAT64 address that leads to it, and one that names a NAT64 address does not permit the IPv4 address inside it.
 
-One case cannot be recognised. A network can use a NAT64 prefix of its own, taken from ordinary global space, and then an address under it looks like any other IPv6 address and the IPv4 address inside it is not examined. Targets reached that way are checked as ordinary IPv6 addresses.
+A range does not name what is inside a translation prefix unless it is at least as specific as the prefix. The operator's own IPv6 allocation is the natural thing to put in a warrant, and a NAT64 prefix is usually carved out of it, so a range that merely covers the prefix would otherwise vouch for any IPv4 address a hostile answer put behind the gateway, private ones included. Such an address is judged by the IPv4 address inside it like any other. To permit it on purpose, name the address itself or a range inside the prefix. This applies to the well-known prefix, to 6to4 and to the prefixes declared below.
 
 The refusal says which kind of address it was, for example that the address is the NAT64 form of a link-local one, and the audit record carries the same text.
+
+### Declaring the network's own NAT64 prefixes
+
+A network can use a NAT64 prefix of its own, taken from ordinary global space. An address under it looks like any other IPv6 address, so nothing in the address says the traffic ends up at an IPv4 address behind a gateway, and without help a hostile answer could name `10.0.0.1` through it and pass for a public address. Tessera cannot tell such a prefix from any other, so the operator says which they are, in the settings:
+
+```json
+{
+  "network": {
+    "nat64_prefixes": ["2001:db8:64::/96"]
+  }
+}
+```
+
+An address under a listed prefix is judged by the IPv4 address inside it, exactly like one under `64:ff9b::/96`. The prefix length tells where the IPv4 address sits, following RFC 6052: the lengths are `/32`, `/40`, `/48`, `/56`, `/64` and `/96`, and for the shorter ones the IPv4 address starts after the prefix and skips bits 64 to 71. An address under the prefix that a gateway would not produce, because a bit that must be zero is set, is refused: there is no telling which IPv4 address it leads to.
+
+The default is no prefix, and the list can only make the check stricter, with one exception. `64:ff9b:1::/48` is the space RFC 8215 sets aside for NAT64 inside one network, and it is refused until the operator lists a prefix inside it; the prefix then opens only itself, and only for addresses whose IPv4 part is public. A prefix is refused at start-up, with a message, if it:
+
+- is not written as an IPv6 prefix of one of those lengths, or has stray bits beyond its length (`2001:db8:64::1/96` is probably a typo for `2001:db8:64::/96`);
+- lies outside `2000::/3` and `64:ff9b:1::/48`, so declaring `fe80::/64` or `::/32` cannot turn refused space into space judged by whatever bits happen to sit in it;
+- touches `2001::/23`, `2002::/16` or `64:ff9b::/96`, which are already judged on their own terms;
+- overlaps another listed prefix, because where the IPv4 address sits would be ambiguous;
+- would make the list longer than 16.
+
+The settings and the engine have to agree. The engine decides every request, and an engine that was not told about the prefixes would treat an address behind the gateway as an ordinary one, so the transport refuses to start on an engine whose list differs from the settings and prints both.
 
 ## Banners and TLS handshakes
 
