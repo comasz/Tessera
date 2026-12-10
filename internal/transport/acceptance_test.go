@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"testing"
@@ -339,6 +340,50 @@ func TestEveryDoorWorksWhenTheWarrantCoversIt(t *testing.T) {
 				}
 				if calls := e.resolver.Calls(); len(calls) != 1 {
 					t.Fatalf("the name was looked up %d times, want once", len(calls))
+				}
+			})
+		})
+	}
+}
+
+// A warrant can end between the decision and the connection: the name is
+// looked up in between, and a lookup can be slow. The answer is judged against
+// the warrant as it is then, so a window that has closed or a revocation that
+// has landed stops the connection even though the request was decided while the
+// warrant was active.
+func TestAWarrantThatEndsWhileTheNameIsLookedUpStopsTheRequest(t *testing.T) {
+	endings := map[string]func(t *testing.T, e *env, now *time.Time){
+		"the window closes": func(_ *testing.T, _ *env, now *time.Time) { *now = windowEnd },
+		"it is revoked": func(t *testing.T, e *env, _ *time.Time) {
+			if err := e.store.Revoke("w-1", testNow.Add(time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			// The clock moves past the revocation too, as it would in life.
+		},
+	}
+	for name, end := range endings {
+		t.Run(name, func(t *testing.T) {
+			eachDoor(t, func(t *testing.T, d door) {
+				e := newEnv(t, []string{"app.example.com", "127.0.0.1"}, authz.TierActiveSafe)
+				now := testNow
+				e.layer.now = func() time.Time { return now }
+				e.resolver.fn = func(string, int) ([]netip.Addr, error) {
+					end(t, e, &now)
+					now = now.Add(2 * time.Minute)
+					return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+				}
+				srv := e.listenRaw(silent)
+
+				err := d.reach(e, t.Context(), defaultCheck(), "app.example.com", srv.port)
+				wantRefused(t, err, authz.ErrNotActive)
+				if srv.accepted.Load() != 0 {
+					t.Fatal("a warrant that had ended was used to open a connection")
+				}
+				recs := e.records()
+				if len(recs) != 2 || recs[0].Entry.Outcome != authz.OutcomeAllowed ||
+					recs[1].Entry.Action != authz.ActionDNSRecheck || recs[1].Entry.Outcome != authz.OutcomeRefused ||
+					recs[1].Entry.WarrantID != "w-1" {
+					t.Fatalf("records: %+v", recs)
 				}
 			})
 		})
