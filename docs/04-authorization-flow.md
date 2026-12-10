@@ -35,6 +35,18 @@ Scanner asks the enforced transport for a host
 
 Every box that touches a target sits behind the scope resolver. There is no path from a scanner to the network that does not pass through it.
 
+## What the audit log holds
+
+One record for each request that was attempted, whichever door it used (a GET, a HEAD, a banner read or a TLS handshake), allowed or refused, with the warrant id, the run, the tier and the host.
+
+- **A redirect hop is a request.** A chain of three hops is three records.
+- **A refusal on the name is one record.** The host is judged before it is looked up, so a refused host is never resolved.
+- **A refused answer is a second record.** When a name in scope resolves to an address the warrant does not permit, the log holds the decision that allowed the request and then a `dns-recheck` refusal with the same warrant id. An allowed answer adds nothing.
+- **What was never attempted is not recorded.** A method or header the layer never sends, a port the settings do not list, a host written in an ambiguous form and a request whose context had already ended all fail before a decision, so there is no record and nothing was sent.
+- **No record, no request.** If the record cannot be written the request is refused.
+
+The tests hold the transport to this on every door: a refusal is judged by whether the target's listener saw a connection, and over a mixed session the number of contacts with a server equals the number of allowed decisions less the answers refused afterwards. A warrant that ends or is revoked while the name is being looked up stops the request too.
+
 ## Rate limits
 
 Every request, and every redirect hop, takes a slot under two limits from the settings before it goes out: one ceiling across all targets, and one for each host. The request has to fit under both, so a target is never flooded however many checks run at once. The `burst` setting is how many requests may go out back to back, to one host and across all targets, before the rates apply.
