@@ -1,0 +1,124 @@
+package discovery
+
+import (
+	"errors"
+	"net/netip"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// Source says where a candidate came from.
+type Source string
+
+// The passive sources.
+const (
+	// SourceCT is a certificate transparency log or an aggregator of them.
+	SourceCT Source = "certificate-transparency"
+)
+
+// Status says how far a candidate has been confirmed.
+type Status string
+
+// StatusUnverified is the only status a passive source can produce. Only an
+// active-safe check, run under a warrant that covers the name, may move a
+// candidate past it, and that happens outside this package.
+const StatusUnverified Status = "unverified"
+
+// Candidate is a name a public source says exists. It is a lead, not a fact.
+type Candidate struct {
+	// Name is the host name in lower case, ASCII or punycode, without a
+	// trailing dot.
+	Name string
+	// Source is where the name was published.
+	Source Source
+	// Status is always StatusUnverified for a passive source.
+	Status Status
+	// Certificates is how many certificates in the answer name this host.
+	Certificates int
+	// Latest describes the newest certificate (by start of validity) that
+	// names this host. Fields the source did not give are zero.
+	Latest CertEvidence
+}
+
+// CertEvidence is what a certificate record shows about a name. It is shown to
+// the operator as evidence, so every text field is cleaned and bounded.
+type CertEvidence struct {
+	// Issuer is the issuer as the source printed it.
+	Issuer string
+	// NotBefore and NotAfter bound the certificate's validity, in UTC.
+	NotBefore, NotAfter time.Time
+}
+
+// Limits on a host name, fixed by DNS.
+const (
+	maxNameLen  = 253
+	maxLabelLen = 63
+	maxTextLen  = 200
+)
+
+var errNotName = errors.New("not a valid host name")
+
+// normalizeName lower-cases and validates a host name. It accepts only ASCII
+// letters, digits and hyphens (punycode for international names), so what a
+// public source publishes cannot carry control characters, spaces, ports,
+// paths or look-alike Unicode into the surface. An IP address is not a name.
+func normalizeName(s string) (string, error) {
+	s = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+	if s == "" || len(s) > maxNameLen {
+		return "", errNotName
+	}
+	if _, err := netip.ParseAddr(s); err == nil {
+		return "", errNotName
+	}
+	for _, label := range strings.Split(s, ".") {
+		if label == "" || len(label) > maxLabelLen || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", errNotName
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return "", errNotName
+			}
+		}
+	}
+	return s, nil
+}
+
+// normalizeSubject validates the domain a collector was asked about. It must
+// be a name of at least two labels, so a collector cannot be pointed at a whole
+// top-level domain.
+func normalizeSubject(s string) (string, error) {
+	n, err := normalizeName(s)
+	if err != nil {
+		return "", errors.New("the subject domain is not a valid host name")
+	}
+	if !strings.Contains(n, ".") {
+		return "", errors.New("the subject domain needs at least two labels, such as example.com")
+	}
+	return n, nil
+}
+
+// under reports whether name is domain itself or a name below it, comparing
+// whole labels: "badexample.com" is not under "example.com". Both must
+// already be normalised.
+func under(domain, name string) bool {
+	return name == domain || strings.HasSuffix(name, "."+domain)
+}
+
+// cleanText makes a string a source printed safe to show: valid UTF-8, no
+// control characters, bounded length.
+func cleanText(s string) string {
+	s = strings.ToValidUTF8(s, "?")
+	var b strings.Builder
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == '\u2028' || r == '\u2029' {
+			r = ' '
+		}
+		if b.Len()+utf8.RuneLen(r) > maxTextLen {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
