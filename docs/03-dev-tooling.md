@@ -41,6 +41,8 @@ Use [Task](https://taskfile.dev) (go-task) with a single `Taskfile.yml` at the r
 
 **Anywhere, `internal/transport` included:** `os/exec`, `os.StartProcess`, `syscall.Exec`, `plugin` and `net/http/cgi` (another program's traffic would not pass the transport), `import "C"` and native source files such as `.c`, `.h` and `.s`, `//go:linkname` and `//go:cgo_` directives, and symlinks, which can hide code from the check.
 
+The linter mirrors this: `net/http` is denied outside `internal/transport`, `internal/api` and `cmd/tessera`, and `net/http/httputil` (its reverse proxy dials on its own) is denied outside `internal/transport`.
+
 Only the `internal/transport` package itself is exempt from the first list. A package below it, or any other directory, is checked like the rest, because the tests that guard `transport` read only that one directory. If the check refuses something you need, the answer is to do it through `transport`, not to widen the check.
 
 ## Continuous integration

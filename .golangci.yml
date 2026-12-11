@@ -13,14 +13,26 @@ linters:
     depguard:
       rules:
         outbound-network:
-          # Only internal/transport may make outbound network calls.
+          # Only internal/transport may make outbound network calls. The two
+          # packages that serve the dashboard may import net/http to listen;
+          # check-scope still refuses anything in them that dials.
+          files:
+            - "$all"
+            - "!**/internal/transport/**"
+            - "!**/internal/api/**"
+            - "!**/cmd/tessera/**"
+            - "!$test"
+          deny:
+            - pkg: net/http
+              desc: outbound HTTP must go through internal/transport
+        outbound-proxy:
+          # A reverse proxy dials on its own, so it is not allowed even where
+          # serving is.
           files:
             - "$all"
             - "!**/internal/transport/**"
             - "!$test"
           deny:
-            - pkg: net/http
-              desc: outbound HTTP must go through internal/transport
             - pkg: net/http/httputil
               desc: outbound HTTP must go through internal/transport
         no-other-programs:
