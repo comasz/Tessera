@@ -36,6 +36,8 @@ A single network layer that every scanner must use. It is the only code allowed 
 - Passive DNS and public records.
 - Results are candidate assets, added to the surface but marked unverified until an active-safe check confirms them.
 
+What a passive source says is treated as untrusted text. A parser in `internal/discovery` keeps only host names at or below the domain the collector was asked about (compared label by label, so `badexample.com` is not under `example.com`). Wildcard names, IP addresses, other domains and names that are not plain ASCII or punycode host names are counted and left out, so the operator can see how noisy an answer was. How many records one answer may hold and how many names it may add are settings (`discovery.max_records`, `discovery.max_candidates`); an answer the transport cut at its size limit still yields what was read, marked truncated. A candidate is never added to a warrant's scope and is never contacted because a source named it: it stays unverified until an active-safe check, under a warrant that covers it, confirms it.
+
 **Active-safe enumeration (tier: active-safe).** Through the enforced transport only.
 - Resolve in-scope hostnames and confirm which are live.
 - Detect services and read banners on common ports, without aggressive port sweeps.

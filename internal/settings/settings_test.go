@@ -83,6 +83,13 @@ func TestParseRefusals(t *testing.T) {
 		"negative banner timeout": `{"tcp":{"banner_timeout":"-1s"}}`,
 		"hour-long banner wait":   `{"tcp":{"banner_timeout":"1h"}}`,
 		"unknown tcp field":       `{"tcp":{"send_this":"x"}}`,
+
+		"zero record cap":         `{"discovery":{"max_records":0}}`,
+		"negative record cap":     `{"discovery":{"max_records":-5}}`,
+		"huge record cap":         `{"discovery":{"max_records":1000001}}`,
+		"zero candidate cap":      `{"discovery":{"max_candidates":0}}`,
+		"huge candidate cap":      `{"discovery":{"max_candidates":2000000}}`,
+		"unknown discovery field": `{"discovery":{"query_everything":true}}`,
 	}
 	for name, in := range cases {
 		if _, err := Parse(strings.NewReader(in)); err == nil {
@@ -169,6 +176,20 @@ func TestTCPDefaultsAndPartialOverride(t *testing.T) {
 	}
 	if s.TCP.BannerTimeout.D() != 500*time.Millisecond || s.TCP.MaxBannerBytes != 4096 {
 		t.Fatalf("an override of one field reset the other: %+v", s.TCP)
+	}
+}
+
+func TestDiscoveryDefaultsAndPartialOverride(t *testing.T) {
+	d := Default().Discovery
+	if d.MaxRecords != 20000 || d.MaxCandidates != 5000 {
+		t.Fatalf("documented defaults changed: %+v", d)
+	}
+	s, err := Parse(strings.NewReader(`{"discovery":{"max_candidates":10}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Discovery.MaxCandidates != 10 || s.Discovery.MaxRecords != 20000 {
+		t.Fatalf("an override of one field reset the other: %+v", s.Discovery)
 	}
 }
 

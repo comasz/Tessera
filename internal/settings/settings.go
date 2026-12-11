@@ -51,6 +51,8 @@ type Settings struct {
 	HTTP HTTPSettings `json:"http"`
 	// TCP shapes the raw TCP and TLS probes (banner reads and handshakes).
 	TCP TCPSettings `json:"tcp"`
+	// Discovery bounds what the passive collectors keep from a public source.
+	Discovery DiscoverySettings `json:"discovery"`
 	// Checks holds check defaults and thresholds.
 	Checks CheckSettings `json:"checks"`
 }
@@ -136,6 +138,18 @@ type TCPSettings struct {
 	BannerTimeout Duration `json:"banner_timeout"`
 }
 
+// DiscoverySettings bound what a passive collector accepts from a public
+// source, so a hostile or very large answer cannot fill memory or the surface
+// with names. The body size of the answer itself is capped by http.max_body_bytes.
+type DiscoverySettings struct {
+	// MaxRecords caps how many records of one answer are read (default 20000).
+	// Records past the cap are not read and the result is marked truncated.
+	MaxRecords int `json:"max_records"`
+	// MaxCandidates caps how many distinct names one answer may add to the
+	// surface (default 5000). Names past the cap are dropped and counted.
+	MaxCandidates int `json:"max_candidates"`
+}
+
 // CheckSettings are check defaults and thresholds.
 type CheckSettings struct {
 	// DefaultTier is the tier a new run starts at (default "passive").
@@ -177,6 +191,10 @@ func Default() Settings {
 		TCP: TCPSettings{
 			MaxBannerBytes: 4096,
 			BannerTimeout:  Duration(3 * time.Second),
+		},
+		Discovery: DiscoverySettings{
+			MaxRecords:    20000,
+			MaxCandidates: 5000,
 		},
 		Checks: CheckSettings{
 			DefaultTier:        authz.TierPassive.String(),
@@ -265,6 +283,9 @@ func (s Settings) Validate() error {
 	if err := s.TCP.validate(); err != nil {
 		return err
 	}
+	if err := s.Discovery.validate(); err != nil {
+		return err
+	}
 	t, err := authz.ParseTier(s.Checks.DefaultTier)
 	if err != nil {
 		return fmt.Errorf("checks.default_tier: %w", err)
@@ -326,6 +347,23 @@ func (t TCPSettings) validate() error {
 	}
 	if t.BannerTimeout <= 0 || t.BannerTimeout.D() > maxBannerTimeout {
 		return fmt.Errorf("tcp.banner_timeout must be greater than 0 and at most %s", maxBannerTimeout)
+	}
+	return nil
+}
+
+// Bounds for the discovery settings.
+const (
+	minDiscoveryCount = 1
+	maxDiscoveryCount = 1_000_000
+)
+
+func (d DiscoverySettings) validate() error {
+	for name, n := range map[string]int{
+		"discovery.max_records": d.MaxRecords, "discovery.max_candidates": d.MaxCandidates,
+	} {
+		if n < minDiscoveryCount || n > maxDiscoveryCount {
+			return fmt.Errorf("%s must be between %d and %d", name, minDiscoveryCount, maxDiscoveryCount)
+		}
 	}
 	return nil
 }
