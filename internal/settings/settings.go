@@ -10,7 +10,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/netip"
 	"os"
+	"slices"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/comasz/tessera/internal/authz"
@@ -148,7 +152,25 @@ type DiscoverySettings struct {
 	// MaxCandidates caps how many distinct names one answer may add to the
 	// surface (default 5000). Names past the cap are dropped and counted.
 	MaxCandidates int `json:"max_candidates"`
+	// Sources is the allow-list of third-party servers a passive collector may
+	// ask: a source name mapped to the host name of its server (default none,
+	// so nothing is asked until the operator lists a server). The names are the
+	// ones in KnownSources, each of which stands for one fixed kind of question,
+	// so the file says where to ask and never what. A host is a plain lower-case
+	// DNS name, with no scheme, port, path or address in it, and is always
+	// reached over HTTPS on port 443. The warrant must not cover it: a passive
+	// lookup never contacts the target.
+	Sources map[string]string `json:"sources"`
 }
+
+// SourceCertificateTransparency names a certificate transparency search: given
+// a domain, which host names have had certificates issued under it.
+const SourceCertificateTransparency = "certificate-transparency"
+
+// KnownSources lists the source names discovery.sources accepts. A name is a
+// kind of question the transport knows how to put to a server, so a name it
+// does not know cannot be configured.
+func KnownSources() []string { return []string{SourceCertificateTransparency} }
 
 // CheckSettings are check defaults and thresholds.
 type CheckSettings struct {
@@ -364,6 +386,56 @@ func (d DiscoverySettings) validate() error {
 		if n < minDiscoveryCount || n > maxDiscoveryCount {
 			return fmt.Errorf("%s must be between %d and %d", name, minDiscoveryCount, maxDiscoveryCount)
 		}
+	}
+	// Sorted, so the same file always fails with the same message.
+	names := make([]string, 0, len(d.Sources))
+	for name := range d.Sources {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if !slices.Contains(KnownSources(), name) {
+			return fmt.Errorf("discovery.sources: %q is not a source Tessera knows; the names are %s", name, strings.Join(KnownSources(), ", "))
+		}
+		if err := validSourceHost(d.Sources[name]); err != nil {
+			return fmt.Errorf("discovery.sources.%s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// validSourceHost accepts a plain, lower-case DNS host name and nothing else.
+// The host is where a request goes, so it has to be exactly one name: no
+// address (an address would skip the name checks), no port, scheme, path,
+// credentials or spaces, and no spelling that two parsers could read two ways.
+func validSourceHost(h string) error {
+	switch {
+	case h == "":
+		return errors.New("name the host of the server")
+	case len(h) > 253:
+		return errors.New("the host name is too long")
+	case h != strings.ToLower(h):
+		return errors.New("write the host name in lower case")
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return errors.New("a source is reached by host name, not by IP address")
+	}
+	labels := strings.Split(h, ".")
+	if len(labels) < 2 {
+		return errors.New("the host must be a full domain name such as ct.example.net")
+	}
+	for _, label := range labels {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("%q is not a host name (empty or over-long label, or a label that starts or ends with a hyphen; no trailing dot)", h)
+		}
+		for i := 0; i < len(label); i++ {
+			if c := label[i]; (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return fmt.Errorf("%q is not a plain host name: use only lower-case ASCII letters, digits and hyphens (punycode for other scripts), with no scheme, port, path or credentials", h)
+			}
+		}
+	}
+	if last := labels[len(labels)-1][0]; last < 'a' || last > 'z' {
+		return fmt.Errorf("%q does not end in a name: its last label must start with a letter", h)
 	}
 	return nil
 }
