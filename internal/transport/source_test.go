@@ -437,8 +437,8 @@ func TestARedirectFromASourceIsNeverFollowed(t *testing.T) {
 			if !errors.Is(err, ErrSourceAnswer) || errors.Is(err, ErrRefused) {
 				t.Fatalf("error = %v, want an unusable answer", err)
 			}
-			if !strings.Contains(err.Error(), "302") || strings.Contains(err.Error(), location) {
-				t.Errorf("the error should give the status and not repeat where it pointed: %v", err)
+			if !strings.Contains(err.Error(), "redirect") || !strings.Contains(err.Error(), "302") || strings.Contains(err.Error(), location) {
+				t.Errorf("the error should say it was a redirect, give the status and not repeat where it pointed: %v", err)
 			}
 			if srv.Hits() != 1 || len(se.dials()) != 1 {
 				t.Fatalf("the source was contacted %d times over %d connections, want one", srv.Hits(), len(se.dials()))
@@ -797,4 +797,45 @@ func TestTheLayerKeepsItsOwnCopyOfTheSourceList(t *testing.T) {
 	if got := se.sourcesFor("example.com").Names(); len(got) != 1 {
 		t.Fatalf("names = %v", got)
 	}
+}
+
+// FuzzNormalizeSubject holds the one parser that turns a caller's text into
+// part of a request. Whatever it accepts is plain, is stable when read again,
+// and cannot change the URL a lookup is built into.
+func FuzzNormalizeSubject(f *testing.F) {
+	for _, s := range []string{
+		"example.com", "Example.COM.", "a.b.example.com", "xn--bcher-kva.example", "example", "",
+		"example.com/", "example.com?x", "example.com#x", "u@example.com", "example.com:443", "192.0.2.1",
+		"2001:db8::1", "example.com\r\nX: y", "ex ample.com", "*.example.com", "example.com&output=xml",
+		"-a.example.com", "example..com", "a.example.123", "example.com\x00", "example。com",
+	} {
+		f.Add(s)
+	}
+	srv := sourceServer{host: srcHost, shape: sourceShapes[srcName]}
+	f.Fuzz(func(t *testing.T, s string) {
+		got, err := normalizeSubject(s)
+		if err != nil {
+			return
+		}
+		if got == "" || len(got) > maxHostLen || strings.HasPrefix(got, ".") || strings.HasSuffix(got, ".") || strings.Contains(got, "..") {
+			t.Fatalf("%q was accepted as %q", s, got)
+		}
+		for i := 0; i < len(got); i++ {
+			if c := got[i]; (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '.' {
+				t.Fatalf("%q was accepted as %q, which has %q in it", s, got, c)
+			}
+		}
+		if again, err := normalizeSubject(got); err != nil || again != got {
+			t.Fatalf("%q is accepted as %q but reading that again gives %q, %v", s, got, again, err)
+		}
+		if _, err := netip.ParseAddr(got); err == nil {
+			t.Fatalf("%q was accepted as the address %q", s, got)
+		}
+		b := newSourceBinding(srcName, srv, got)
+		u, err := url.Parse(b.target)
+		if err != nil || u.Scheme != "https" || u.Host != srcHost || u.Path != "/" || u.User != nil || u.Fragment != "" ||
+			u.Query().Get("q") != "%."+got || len(u.Query()) != 2 {
+			t.Fatalf("%q builds %q", got, b.target)
+		}
+	})
 }
