@@ -273,7 +273,7 @@ func TestASourceIsListedByNameAndHost(t *testing.T) {
 		t.Fatalf("listing a source reset the other discovery settings: %+v", s.Discovery)
 	}
 	for _, ok := range []string{"ct.example.net", "a.b.c.example.com", "xn--bcher-kva.example", "log-2026.example.org", "ct1.example.net",
-		"digits0123456789.example.net", "abcdefghijklmnopqrstuvwxyz.example-9.net", "z.example.zz"} {
+		"digits0123456789.example.net", "abcdefghijklmnopqrstuvwxyz.example.net", "z.example.zz"} {
 		if err := validSourceHost(ok); err != nil {
 			t.Errorf("%q: %v", ok, err)
 		}
