@@ -36,6 +36,8 @@ A single network layer that every scanner must use. It is the only code allowed 
 - Passive DNS and public records.
 - Results are candidate assets, added to the surface but marked unverified until an active-safe check confirms them.
 
+A passive check asks a third party about a domain and sends nothing to the target. Which third parties may be asked is the operator's list in the settings (`discovery.sources`, a source name mapped to the host name of its server; the default is none), and what is asked is fixed in the transport: the collector names a warrant, a run, the domain and one of the listed sources, never a URL. The warrant is asked about the domain at the passive tier before anything is looked up, and the source's server, which is not the target, must be at a public address that the warrant does not cover. [04-authorization-flow.md](04-authorization-flow.md) has the rules.
+
 What a passive source says is treated as untrusted text. A parser in `internal/discovery` keeps only host names at or below the domain the collector was asked about (compared label by label, so `badexample.com` is not under `example.com`). Wildcard names, IP addresses, other domains and names that are not plain ASCII or punycode host names are counted and left out, so the operator can see how noisy an answer was. How many records one answer may hold and how many names it may add are settings (`discovery.max_records`, `discovery.max_candidates`); an answer the transport cut at its size limit still yields what was read, marked truncated. A candidate is never added to a warrant's scope and is never contacted because a source named it: it stays unverified until an active-safe check, under a warrant that covers it, confirms it.
 
 **Active-safe enumeration (tier: active-safe).** Through the enforced transport only.
@@ -55,7 +57,7 @@ Each check declares its tier, reads only what the enforced transport returned, a
 
 ## Settings
 
-Every rate limit, timeout, port list, NAT64 prefix list, tier default and threshold lives in one settings file with documented defaults. Secrets (vulnerability-feed and AI keys) come only from the environment.
+Every rate limit, timeout, port list, NAT64 prefix list, passive source list, tier default and threshold lives in one settings file with documented defaults. Secrets (vulnerability-feed and AI keys) come only from the environment.
 
 ## Build phases
 
