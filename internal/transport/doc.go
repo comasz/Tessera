@@ -47,6 +47,18 @@
 //   - What a server sends is bounded in size and time by the settings, and a
 //     certificate that does not verify is still returned, with the reason.
 //
+// A passive check can still ask a third party about a domain, through Sources.
+// The caller names a warrant, a run and the domain, and picks one of the servers
+// the settings list (discovery.sources) by name; it never supplies a URL. The
+// request is a fixed GET built here, and the enforcer admits that one URL. The
+// engine decides the lookup about the domain at the passive tier before the
+// server's name is looked up, and refuses a server the warrant covers. The
+// server is not the target, so the warrant does not vouch for its addresses:
+// they must be public and not covered by the warrant, which is checked on the
+// answer and again on the socket. A redirect is never followed, no cookie is
+// kept, and the server's host takes its slots under the rate limits like any
+// other. It shares the enforcer, the dialer and the audit log with Client.
+//
 // The tests in this package read its own source to make sure no second route
 // onto the network appears: one http.Transport, one net.Dialer, one place where
 // a request is handed on, which comes after the decision, and one place where a

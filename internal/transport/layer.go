@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"context"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -63,6 +64,15 @@ type Layer struct {
 	// limiter holds back every request that would go out faster than the
 	// settings allow. New always builds one; there is no way to leave it out.
 	limiter *limiter
+	// sources is the allow-list of third-party servers a passive lookup may ask,
+	// copied from the settings, with the one question each is asked.
+	sources map[string]sourceServer
+	// dial opens one TCP connection to an address that has already been checked.
+	// It is nil, meaning the real dialer, in every layer New builds. Tests set it
+	// to reach a local server for an address the checks would never let a
+	// real connection go to; an invariant test keeps non-test code from setting
+	// it, and the address checks run before it is called.
+	dial func(ctx context.Context, nd *net.Dialer, address string) (net.Conn, error)
 }
 
 // New builds a layer.
@@ -88,8 +98,13 @@ func New(cfg Config) (*Layer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("transport: the settings are not usable: %w", err)
 	}
+	sources, err := newSourceServers(cfg.Settings.Discovery.Sources)
+	if err != nil {
+		return nil, err
+	}
 	l := &Layer{
 		limiter:  lim,
+		sources:  sources,
 		engine:   cfg.Engine,
 		timeouts: cfg.Settings.Timeouts,
 		http:     cfg.Settings.HTTP,
@@ -131,7 +146,7 @@ func (l *Layer) Client(c Check) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newClient(l, c), nil
+	return newClient(l, c, nil), nil
 }
 
 // bind checks that a check can contact a target at all and returns a private
@@ -145,7 +160,7 @@ func (c Check) bind() (Check, error) {
 	case !c.Tier.Valid():
 		return Check{}, errors.New("transport: the check declares no valid tier")
 	case c.Tier < authz.TierActiveSafe:
-		return Check{}, errors.New("transport: a passive check sends nothing to the target, so it gets no client; declare active-safe or above to contact it")
+		return Check{}, errors.New("transport: a passive check sends nothing to the target, so it gets no client; declare active-safe or above to contact it (a passive lookup at a third-party source goes through Sources)")
 	}
 	if c.Approval != nil {
 		a := *c.Approval

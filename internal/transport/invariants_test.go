@@ -1,11 +1,14 @@
 package transport
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -106,7 +109,8 @@ func TestThereIsOneTransportAndOneDialler(t *testing.T) {
 
 func TestEveryNetworkSendIsBehindADecision(t *testing.T) {
 	// The only place a request is handed to the network transport is the
-	// enforcer, and it comes after the call to Decide.
+	// enforcer, and it comes after the call to decide, the client's one way of
+	// asking the engine (see TestTheEngineIsAskedInOnePlaceForEachKindOfRequest).
 	for name, f := range parsePackage(t) {
 		for _, d := range f.Decls {
 			fn, ok := d.(*ast.FuncDecl)
@@ -123,7 +127,7 @@ func TestEveryNetworkSendIsBehindADecision(t *testing.T) {
 					switch {
 					case sel.Sel.Name == "RoundTrip" && isInner(sel.X):
 						sends = append(sends, call.Pos())
-					case sel.Sel.Name == "Decide":
+					case sel.Sel.Name == "decide":
 						decides = append(decides, call.Pos())
 					}
 				}
@@ -166,7 +170,7 @@ func TestEveryRequestWaitsForTheRateLimitBeforeItIsDecided(t *testing.T) {
 						switch {
 						case sel.Sel.Name == "wait" && isLimiter(sel.X):
 							waits = append(waits, call.Pos())
-						case sel.Sel.Name == "Decide":
+						case sel.Sel.Name == "decide":
 							decides = append(decides, call.Pos())
 						}
 					}
@@ -378,5 +382,163 @@ func TestTLSIsOnlyLaidOverTheGuardedConnectionAndVerificationIsOnlySkippedOnce(t
 	}
 	if len(skips) != 1 || skips[0] != "probe.go" {
 		t.Errorf("InsecureSkipVerify appears in %v, want once, in probe.go", skips)
+	}
+}
+
+func TestTheEngineIsAskedInOnePlaceForEachKindOfRequest(t *testing.T) {
+	// Each way of asking the engine has one call site, so a new route onto the
+	// network cannot decide (or skip deciding) by a path nobody reads. A request
+	// to a target is decided in the client's decide and in a probe; a passive
+	// lookup at a source only in the client's decide; and the address check for
+	// either kind only in checkAnswer, which verified and control both use.
+	want := map[string][]string{
+		"decide":            {"http.go RoundTrip"},
+		"Decide":            {"http.go decide", "probe.go probe"},
+		"DecideSource":      {"http.go decide"},
+		"CheckResolved":     {"dial.go checkAnswer"},
+		"CheckSourceAnswer": {"dial.go checkAnswer"},
+		"checkAnswer":       {"dial.go verified", "dial.go control"},
+		"admit":             {"http.go RoundTrip"},
+		"dialTCP":           {"dial.go connect"},
+	}
+	for name, sites := range want {
+		got := callSites(t, name)
+		sort.Strings(got)
+		sort.Strings(sites)
+		if strings.Join(got, ",") != strings.Join(sites, ",") {
+			t.Errorf("%s is called from %v, want only %v", name, got, sites)
+		}
+	}
+}
+
+func TestASourceRequestIsAdmittedBeforeItTakesASlotAndIsDecided(t *testing.T) {
+	for name, f := range parsePackage(t) {
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || name != "http.go" || fn.Name.Name != "RoundTrip" {
+				continue
+			}
+			var admits, waits []token.Pos
+			ast.Inspect(fn, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+						switch {
+						case sel.Sel.Name == "admit":
+							admits = append(admits, call.Pos())
+						case sel.Sel.Name == "wait" && isLimiter(sel.X):
+							waits = append(waits, call.Pos())
+						}
+					}
+				}
+				return true
+			})
+			if len(admits) != 1 || len(waits) != 1 || admits[0] > waits[0] {
+				t.Error("RoundTrip must admit a source request exactly once, before it waits for a slot")
+			}
+			return
+		}
+	}
+	t.Error("the enforcer's RoundTrip was not found")
+}
+
+func TestWhichRulesJudgeAnAddressDependsOnlyOnTheDialersBinding(t *testing.T) {
+	// checkAnswer is where a connection's address is judged. It chooses the rules
+	// for a source by the dialer's own binding, never by anything a request says.
+	for name, f := range parsePackage(t) {
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || name != "dial.go" || fn.Name.Name != "checkAnswer" {
+				continue
+			}
+			read := map[string]bool{}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok {
+					if id, ok := sel.X.(*ast.Ident); ok && id.Name == "d" {
+						read[sel.Sel.Name] = true
+					}
+				}
+				return true
+			})
+			for _, field := range []string{"layer", "check", "source", "request"} {
+				delete(read, field)
+			}
+			if len(read) != 0 {
+				t.Errorf("checkAnswer reads %v of the dialer besides its binding", read)
+			}
+			return
+		}
+	}
+	t.Error("checkAnswer was not found")
+}
+
+func TestTheDialSeamIsNeverSetByProductionCode(t *testing.T) {
+	// Layer.dial replaces how a checked address is connected to. It is for tests,
+	// which cannot let a real connection go to a documentation address. Nothing
+	// outside a test file may assign it, in a literal or otherwise, and the only
+	// place that reads it is dialTCP.
+	for name, f := range parsePackage(t) {
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				for _, lhs := range x.Lhs {
+					if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "dial" {
+						t.Errorf("%s assigns a field named dial; only tests may set the dial seam", name)
+					}
+				}
+			case *ast.KeyValueExpr:
+				if id, ok := x.Key.(*ast.Ident); ok && id.Name == "dial" {
+					t.Errorf("%s sets a field named dial in a literal; only tests may set the dial seam", name)
+				}
+			case *ast.SelectorExpr:
+				if x.Sel.Name == "dial" && name != "dial.go" && name != "layer.go" {
+					t.Errorf("%s reads a field named dial; only dialTCP does", name)
+				}
+			}
+			return true
+		})
+	}
+}
+
+func TestNothingLetsACallerChooseWhereASourceIsAsked(t *testing.T) {
+	// The caller names a warrant, a run and a subject, and picks a source by
+	// name. If the API took a URL, a path, a header or a host, a lookup at a
+	// source could be pointed anywhere.
+	check := reflect.TypeOf(PassiveCheck{})
+	var fields []string
+	for i := range check.NumField() {
+		fields = append(fields, check.Field(i).Name)
+	}
+	if strings.Join(fields, ",") != "WarrantID,RunID,Subject" {
+		t.Errorf("PassiveCheck has the fields %v; any new one must be reviewed as a way to steer a lookup", fields)
+	}
+	for _, c := range []struct {
+		recv reflect.Type
+		name string
+		in   []reflect.Kind
+	}{
+		{reflect.TypeOf(&Sources{}), "Fetch", []reflect.Kind{reflect.Interface, reflect.String}},
+		{reflect.TypeOf(&Sources{}), "Names", nil},
+		{reflect.TypeOf(&Layer{}), "Sources", []reflect.Kind{reflect.Struct}},
+	} {
+		m, ok := c.recv.MethodByName(c.name)
+		if !ok {
+			t.Errorf("%v has no method %s", c.recv, c.name)
+			continue
+		}
+		var in []reflect.Kind
+		for i := 1; i < m.Type.NumIn(); i++ { // the receiver is first
+			in = append(in, m.Type.In(i).Kind())
+		}
+		if fmt.Sprint(in) != fmt.Sprint(c.in) {
+			t.Errorf("%v.%s takes %v, want %v", c.recv, c.name, in, c.in)
+		}
+	}
+	var exported []string
+	st := reflect.TypeOf(&Sources{})
+	for i := range st.NumMethod() {
+		exported = append(exported, st.Method(i).Name)
+	}
+	if strings.Join(exported, ",") != "Fetch,Names" {
+		t.Errorf("Sources has the methods %v, want only Fetch and Names", exported)
 	}
 }

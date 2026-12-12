@@ -112,3 +112,29 @@ Two rules are specific to raw connections.
 - **Only listed ports.** A probe connects only to the ports in the settings (`checks.ports` and `checks.exposed_ports`), so a scan cannot turn into a port sweep. The settings also bound how much of a banner is read and for how long (`tcp.max_banner_bytes`, `tcp.banner_timeout`), so a server cannot keep a probe reading.
 
 A handshake reads the certificate whatever it is, including one that has expired, is self-signed or belongs to another name. It does not stop there: the chain is checked against the trusted roots afterwards and the reason it is not trusted is reported with the certificate. A host name must be written as a plain name or in the usual form of an address; forms such as `127.1` that different systems read differently are refused.
+
+## Passive lookups at a third-party source
+
+A passive check sends nothing to the target. It asks somebody else, such as a certificate transparency search, what they know about a domain. That is the one case where the transport talks to a host the warrant does not name, so it is narrower than anything else the transport does.
+
+**Where to ask is the operator's choice, what to ask is not.** The settings list the servers, each under the name of one kind of question:
+
+```json
+{
+  "discovery": {
+    "sources": {
+      "certificate-transparency": "ct.example.net"
+    }
+  }
+}
+```
+
+The default is no source, so nothing is asked until a server is listed. A host is a plain lower-case name (no scheme, port, path, credentials or address), always reached over HTTPS on port 443, and the file is refused at start-up if it is anything else or if the source name is not one Tessera knows. A collector gives the transport a warrant, a run, the domain the lookup is about and the name of a source. It never gives a URL, a path, a query or a header: the request is a fixed GET built by the transport from the domain, and the enforcer sends that one URL and nothing else. The domain has to be a plain ASCII name of at least two labels, so it cannot carry a port, a path, a query or an address into the request.
+
+**The warrant is asked about the domain, first.** The lookup takes its rate-limit slot, then the engine decides it, as a passive lookup about the domain, before the source's name is looked up. The tier is passive whatever the warrant permits, so a lookup can never run at a higher one. The decision is refused, and recorded, if the warrant does not cover the domain, is not active, or is revoked. It is refused too if the warrant covers the source's own host name, because asking it would then be contacting the target. The domain's own hosts are never looked up or contacted.
+
+**The source's server is judged as a third party.** The warrant cannot vouch for it, so its addresses have to be public, by the rules under [What counts as a public address](#what-counts-as-a-public-address), and a warrant that names a private address does not make it acceptable. An address the warrant does cover, directly or as the IPv4 address inside a NAT64 or 6to4 form, is refused as well: a passive lookup that reached it would put a packet on the target. The answer is checked after the name is looked up and again on the socket, and the connection is made to a checked address by number, as for any request.
+
+**What is sent and what is kept.** One GET over HTTPS with an `Accept` header and the User-Agent from the settings, and nothing else. A redirect is never followed, whether it points at the same host or another, and only a 200 answer is returned. No cookie is kept, no connection is reused, and the answer is cut at `http.max_body_bytes`. Whatever the source says is untrusted input for the parser.
+
+**In the audit log.** One record for each lookup, about the domain, at the passive tier, with the source's name and host in the detail (the query is left out, as for any request). If the source's address is then refused there is a second, `dns-recheck` record about the source's host. A subject that is not well formed, a source that is not listed and a lookup whose context had already ended fail before a decision, so nothing is recorded and nothing was sent. The source's host is rate limited per host and per address like any other host.

@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
@@ -90,10 +91,66 @@ func TestParseRefusals(t *testing.T) {
 		"zero candidate cap":      `{"discovery":{"max_candidates":0}}`,
 		"huge candidate cap":      `{"discovery":{"max_candidates":2000000}}`,
 		"unknown discovery field": `{"discovery":{"query_everything":true}}`,
+
+		"unknown source":            `{"discovery":{"sources":{"anything-goes":"ct.example.net"}}}`,
+		"source name in other case": `{"discovery":{"sources":{"Certificate-Transparency":"ct.example.net"}}}`,
+		"source with no host":       `{"discovery":{"sources":{"certificate-transparency":""}}}`,
+		"source host null":          `{"discovery":{"sources":{"certificate-transparency":null}}}`,
+		"source host a number":      `{"discovery":{"sources":{"certificate-transparency":7}}}`,
+		"sources as a list":         `{"discovery":{"sources":["ct.example.net"]}}`,
+	}
+	for name, host := range notPlainSourceHosts {
+		// Encoded as JSON, so a control character reaches the host check instead of
+		// being a syntax error of its own.
+		enc, err := json.Marshal(map[string]any{"discovery": map[string]any{"sources": map[string]string{SourceCertificateTransparency: host}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cases["source host with "+name] = string(enc)
 	}
 	for name, in := range cases {
 		if _, err := Parse(strings.NewReader(in)); err == nil {
 			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+var notPlainSourceHosts = map[string]string{
+	"a URL":                    "https://ct.example.net",
+	"a URL path":               "ct.example.net/search",
+	"a port":                   "ct.example.net:8443",
+	"credentials":              "user@ct.example.net",
+	"a query":                  "ct.example.net?x=1",
+	"a fragment":               "ct.example.net#x",
+	"an IPv4 address":          "192.0.2.10",
+	"an IPv6 address":          "2001:db8::1",
+	"a bracketed IPv6 address": "[2001:db8::1]",
+	"a mapped address":         "::ffff:192.0.2.10",
+	"a single label":           "localhost",
+	"upper case":               "CT.example.net",
+	"a trailing dot":           "ct.example.net.",
+	"an empty label":           "ct..example.net",
+	"a leading dot":            ".example.net",
+	"a leading hyphen":         "-ct.example.net",
+	"a trailing hyphen":        "ct-.example.net",
+	"an underscore":            "ct_log.example.net",
+	"a space":                  "ct example.net",
+	"a tab":                    "ct.example.net\t",
+	"a newline":                "ct.example.net\n",
+	"a control character":      "ct.example.net\u0000",
+	"a wildcard":               "*.example.net",
+	"non-ASCII":                "ct.exämple.net",
+	"a numeric last label":     "ct.example.123",
+	"a hex-looking address":    "0x7f.1",
+	"a short IPv4 form":        "127.1",
+	"a very long name":         strings.Repeat("a.", 130) + "net",
+	"a very long label":        strings.Repeat("a", 64) + ".example.net",
+}
+
+func TestOnlyAPlainHostNameCanBeASource(t *testing.T) {
+	for name, host := range notPlainSourceHosts {
+		if err := validSourceHost(host); err == nil {
+			t.Errorf("a source host with %s was accepted: %q", name, host)
 		}
 	}
 }
@@ -190,6 +247,78 @@ func TestDiscoveryDefaultsAndPartialOverride(t *testing.T) {
 	}
 	if s.Discovery.MaxCandidates != 10 || s.Discovery.MaxRecords != 20000 {
 		t.Fatalf("an override of one field reset the other: %+v", s.Discovery)
+	}
+}
+
+func TestNoSourceIsListedByDefault(t *testing.T) {
+	// Nothing is asked of a third party until the operator names the server.
+	d := Default()
+	if len(d.Discovery.Sources) != 0 {
+		t.Fatalf("defaults list sources: %v", d.Discovery.Sources)
+	}
+	if err := d.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestASourceIsListedByNameAndHost(t *testing.T) {
+	s, err := Parse(strings.NewReader(`{"discovery":{"sources":{"certificate-transparency":"ct.example.net"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Discovery.Sources[SourceCertificateTransparency]; got != "ct.example.net" || len(s.Discovery.Sources) != 1 {
+		t.Fatalf("sources = %v", s.Discovery.Sources)
+	}
+	if s.Discovery.MaxRecords != 20000 || s.Discovery.MaxCandidates != 5000 {
+		t.Fatalf("listing a source reset the other discovery settings: %+v", s.Discovery)
+	}
+	for _, ok := range []string{"ct.example.net", "a.b.c.example.com", "xn--bcher-kva.example", "log-2026.example.org", "ct1.example.net",
+		"digits0123456789.example.net", "abcdefghijklmnopqrstuvwxyz.example.net", "z.example.zz"} {
+		if err := validSourceHost(ok); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+}
+
+func TestTheRefusalOfASourceSaysWhichOneAndWhy(t *testing.T) {
+	_, err := Parse(strings.NewReader(`{"discovery":{"sources":{"certificate-transparency":"https://ct.example.net"}}}`))
+	if err == nil || !strings.Contains(err.Error(), "discovery.sources.certificate-transparency") || !strings.Contains(err.Error(), "scheme") {
+		t.Fatalf("error = %v", err)
+	}
+	_, err = Parse(strings.NewReader(`{"discovery":{"sources":{"zone-transfer":"ct.example.net"}}}`))
+	if err == nil || !strings.Contains(err.Error(), "zone-transfer") || !strings.Contains(err.Error(), "certificate-transparency") {
+		t.Fatalf("an unknown source must say what the known ones are: %v", err)
+	}
+}
+
+func TestTheRefusalOfAHostSaysWhatIsWrongWithIt(t *testing.T) {
+	for host, want := range map[string]string{
+		"":                "name the host",
+		"CT.example.net":  "lower case",
+		"192.0.2.10":      "not by IP address",
+		"2001:db8::1":     "not by IP address",
+		"localhost":       "full domain name",
+		"ct.example.net.": "trailing dot",
+		"ct.example.123":  "last label",
+	} {
+		err := validSourceHost(host)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: error = %v, want it to mention %q", host, err, want)
+		}
+	}
+}
+
+func TestEverySourceNameIsAPlainName(t *testing.T) {
+	// Names end up in audit records and messages, so keep them plain.
+	if len(KnownSources()) == 0 {
+		t.Fatal("no known sources")
+	}
+	for _, n := range KnownSources() {
+		for i := 0; i < len(n); i++ {
+			if c := n[i]; (c < 'a' || c > 'z') && c != '-' {
+				t.Errorf("source name %q has %q in it", n, c)
+			}
+		}
 	}
 }
 
