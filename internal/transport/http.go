@@ -65,12 +65,16 @@ type Client struct {
 	layer *Layer
 	check Check
 	http  *http.Client
+	// source is set for the client of a passive lookup at a third-party source,
+	// and nil for every other client. It fixes the one request the client may
+	// make and the host it may connect to.
+	source *sourceBinding
 }
 
-func newClient(l *Layer, c Check) *Client {
-	cl := &Client{layer: l, check: c}
+func newClient(l *Layer, c Check, src *sourceBinding) *Client {
+	cl := &Client{layer: l, check: c, source: src}
 	cl.http = &http.Client{
-		Transport:     &enforcer{client: cl, inner: l.newTransport(&dialer{layer: l, check: c})},
+		Transport:     &enforcer{client: cl, inner: l.newTransport(&dialer{layer: l, check: c, source: src})},
 		CheckRedirect: cl.checkRedirect,
 		Timeout:       l.timeouts.Request.D(),
 	}
@@ -178,6 +182,12 @@ func (c *Client) newRequest(ctx context.Context, r Request) (*http.Request, erro
 // checkRedirect applies the redirect limit from the settings. Whether the
 // next hop may be contacted is decided by the enforcer when it is sent.
 func (c *Client) checkRedirect(_ *http.Request, via []*http.Request) error {
+	if c.source != nil {
+		// A source is asked one fixed question at one host. Where it points the
+		// client next is its own choice, so the redirect itself is handed back
+		// and nothing more is requested.
+		return http.ErrUseLastResponse
+	}
 	max := c.layer.http.MaxRedirects
 	if max == 0 {
 		// Hand back the redirect itself; seeing it is often the point.
@@ -234,6 +244,13 @@ func (e *enforcer) RoundTrip(req *http.Request) (*http.Response, error) {
 	out.Header = e.client.outgoingHeader(req.Header)
 
 	c := e.client
+	if b := c.source; b != nil {
+		// A source client sends the one request its binding allows, and a request
+		// that is anything else stops here, before it takes a slot or is decided.
+		if err := b.admit(out); err != nil {
+			return nil, err
+		}
+	}
 	// Wait for a slot under the rate limits first, so the decision below is
 	// made right before the send. Decided first, a request could sit in the
 	// queue past the end of the warrant's window or its revocation and still
@@ -242,15 +259,7 @@ func (e *enforcer) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := c.layer.limiter.wait(ctx, out.URL.Hostname()); err != nil {
 		return nil, err
 	}
-	err := c.layer.engine.Decide(authz.Request{
-		WarrantID: c.check.WarrantID,
-		RunID:     c.check.RunID,
-		Tier:      c.check.Tier,
-		Approval:  c.check.Approval,
-		Host:      out.URL.Hostname(),
-		Action:    actionFor(out.Method),
-		Detail:    describe(out),
-	}, c.layer.now())
+	err := c.decide(out)
 	if err != nil {
 		// The caller's error already names the request it made. A redirect is a
 		// different URL from that one, so say which hop was refused.
@@ -260,6 +269,32 @@ func (e *enforcer) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, refusal(err)
 	}
 	return e.inner.RoundTrip(out)
+}
+
+// decide asks the engine whether the request may be sent, and the engine
+// records the answer. A client of a passive lookup asks about the subject at the
+// passive tier, naming the source's host so the engine can refuse one the
+// warrant covers; every other client asks about the host it is about to
+// contact, at the tier of its check.
+func (c *Client) decide(out *http.Request) error {
+	if b := c.source; b != nil {
+		return c.layer.engine.DecideSource(authz.Request{
+			WarrantID: c.check.WarrantID,
+			RunID:     c.check.RunID,
+			Host:      b.subject,
+			Action:    actionSource,
+			Detail:    b.detail(out),
+		}, b.host, c.layer.now())
+	}
+	return c.layer.engine.Decide(authz.Request{
+		WarrantID: c.check.WarrantID,
+		RunID:     c.check.RunID,
+		Tier:      c.check.Tier,
+		Approval:  c.check.Approval,
+		Host:      out.URL.Hostname(),
+		Action:    actionFor(out.Method),
+		Detail:    describe(out),
+	}, c.layer.now())
 }
 
 // outgoingHeader builds the headers that are sent from scratch: the allowed

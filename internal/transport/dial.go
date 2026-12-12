@@ -28,6 +28,10 @@ type Resolver interface {
 type dialer struct {
 	layer *Layer
 	check Check
+	// source is set for the dialer of a passive lookup at a third-party source.
+	// It connects to that source's host on port 443 and to nothing else, and the
+	// addresses are judged by the rules for a source instead of for a target.
+	source *sourceBinding
 }
 
 // DialContext implements the dial function of http.Transport.
@@ -45,7 +49,6 @@ func (d *dialer) DialContext(ctx context.Context, network, address string) (net.
 	if err != nil || port == 0 {
 		return nil, fmt.Errorf("%w: %q is not a valid port", ErrInvalidRequest, portText)
 	}
-
 	return d.open(ctx, host, uint16(port))
 }
 
@@ -54,6 +57,12 @@ func (d *dialer) DialContext(ctx context.Context, network, address string) (net.
 // the HTTP transport or of a raw probe. The caller has already been through the
 // rate limit and the engine's decision for the request itself.
 func (d *dialer) open(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	if b := d.source; b != nil && (host != b.host || port != sourcePort) {
+		// The enforcer admits one URL, so this cannot happen; the dialer does not
+		// rely on that. It is checked before the name is looked up, so a host that
+		// is not the source's is never resolved.
+		return nil, fmt.Errorf("%w: a source is asked only at %s on port %d, not at %s on port %d", ErrInvalidRequest, b.host, sourcePort, host, port)
+	}
 	// One budget for the lookup and the connection, from the settings.
 	ctx, cancel := context.WithTimeout(ctx, d.layer.timeouts.Dial.D())
 	defer cancel()
@@ -83,10 +92,26 @@ func (d *dialer) verified(ctx context.Context, host string) ([]netip.Addr, error
 	for i, a := range answer {
 		addrs[i] = a.Unmap()
 	}
-	if err := d.layer.engine.CheckResolved(d.request(host), addrs, d.layer.now()); err != nil {
+	if err := d.checkAnswer(host, addrs); err != nil {
 		return nil, refusal(err)
 	}
 	return addrs, nil
+}
+
+// checkAnswer has the engine judge the addresses host resolved to, or is about
+// to be connected to. The rules depend on whom the connection is for. A target
+// is judged by CheckResolved: the warrant must cover the host, and an address
+// must be public or named by the warrant. A source's server is not the target,
+// so it is judged by CheckSourceAnswer: its host must not be one the warrant
+// covers, and its addresses must be public and not covered either.
+func (d *dialer) checkAnswer(host string, addrs []netip.Addr) error {
+	if b := d.source; b != nil {
+		if host != b.host {
+			return fmt.Errorf("%w: a source is asked only at %s, not at %s", ErrInvalidRequest, b.host, host)
+		}
+		return d.layer.engine.CheckSourceAnswer(b.answerRequest(d.check), b.host, addrs, d.layer.now())
+	}
+	return d.layer.engine.CheckResolved(d.request(host), addrs, d.layer.now())
 }
 
 // connect dials the checked addresses in turn. The time left is shared out
@@ -113,7 +138,7 @@ func (d *dialer) connect(ctx context.Context, host string, addrs []netip.Addr, p
 			continue
 		}
 		attempt, cancel := shareOfDeadline(ctx, len(addrs)-i)
-		conn, err := nd.DialContext(attempt, "tcp", netip.AddrPortFrom(a, port).String())
+		conn, err := d.layer.dialTCP(attempt, &nd, netip.AddrPortFrom(a, port).String())
 		cancel()
 		if err == nil {
 			return conn, nil
@@ -144,11 +169,20 @@ func (d *dialer) control(host string) func(network, address string, c syscall.Ra
 		if err != nil {
 			return refusal(fmt.Errorf("the address %q being connected to cannot be read, so it cannot be checked", address))
 		}
-		if err := d.layer.engine.CheckResolved(d.request(host), []netip.Addr{ap.Addr().Unmap()}, d.layer.now()); err != nil {
+		if err := d.checkAnswer(host, []netip.Addr{ap.Addr().Unmap()}); err != nil {
 			return refusal(err)
 		}
 		return nil
 	}
+}
+
+// dialTCP opens one connection to address, which has been checked. Layer.dial
+// is nil outside tests, which is the real dialer.
+func (l *Layer) dialTCP(ctx context.Context, nd *net.Dialer, address string) (net.Conn, error) {
+	if l.dial != nil {
+		return l.dial(ctx, nd, address)
+	}
+	return nd.DialContext(ctx, "tcp", address)
 }
 
 // request describes the connection to the engine.
