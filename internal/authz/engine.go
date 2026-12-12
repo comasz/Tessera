@@ -68,8 +68,13 @@ func (e *Engine) NAT64Prefixes() NAT64Prefixes { return e.nat64 }
 // to the audit log first; if that write fails the request is refused, so no
 // action can happen without a record of it. Refusals wrap the Err* values.
 func (e *Engine) Decide(req Request, now time.Time) error {
-	verdict := e.evaluate(req, now)
+	return e.record(req, e.evaluate(req, now))
+}
 
+// record writes the verdict on req to the audit log and returns it, or an error
+// if it could not be written. Every decision, whatever kind, is recorded here,
+// so a decision without a record is not possible.
+func (e *Engine) record(req Request, verdict error) error {
 	entry := Entry{
 		WarrantID: req.WarrantID,
 		RunID:     req.RunID,
