@@ -272,7 +272,8 @@ func TestASourceIsListedByNameAndHost(t *testing.T) {
 	if s.Discovery.MaxRecords != 20000 || s.Discovery.MaxCandidates != 5000 {
 		t.Fatalf("listing a source reset the other discovery settings: %+v", s.Discovery)
 	}
-	for _, ok := range []string{"ct.example.net", "a.b.c.example.com", "xn--bcher-kva.example", "log-2026.example.org", "ct1.example.net"} {
+	for _, ok := range []string{"ct.example.net", "a.b.c.example.com", "xn--bcher-kva.example", "log-2026.example.org", "ct1.example.net",
+		"digits0123456789.example.net", "abcdefghijklmnopqrstuvwxyz.example-9.net", "z.example.zz"} {
 		if err := validSourceHost(ok); err != nil {
 			t.Errorf("%q: %v", ok, err)
 		}
@@ -287,6 +288,23 @@ func TestTheRefusalOfASourceSaysWhichOneAndWhy(t *testing.T) {
 	_, err = Parse(strings.NewReader(`{"discovery":{"sources":{"zone-transfer":"ct.example.net"}}}`))
 	if err == nil || !strings.Contains(err.Error(), "zone-transfer") || !strings.Contains(err.Error(), "certificate-transparency") {
 		t.Fatalf("an unknown source must say what the known ones are: %v", err)
+	}
+}
+
+func TestTheRefusalOfAHostSaysWhatIsWrongWithIt(t *testing.T) {
+	for host, want := range map[string]string{
+		"":                "name the host",
+		"CT.example.net":  "lower case",
+		"192.0.2.10":      "not by IP address",
+		"2001:db8::1":     "not by IP address",
+		"localhost":       "full domain name",
+		"ct.example.net.": "trailing dot",
+		"ct.example.123":  "last label",
+	} {
+		err := validSourceHost(host)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: error = %v, want it to mention %q", host, err, want)
+		}
 	}
 }
 
