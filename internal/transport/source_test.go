@@ -839,3 +839,10 @@ func FuzzNormalizeSubject(f *testing.F) {
 		}
 	})
 }
+
+func TestSourcesReportTheSubjectTheyAreBoundTo(t *testing.T) {
+	se := newSourceEnv(t, authz.TierPassive, []string{"example.com"})
+	if got := se.sourcesFor("Example.COM.").Subject(); got != "example.com" {
+		t.Errorf("subject = %q", got)
+	}
+}
