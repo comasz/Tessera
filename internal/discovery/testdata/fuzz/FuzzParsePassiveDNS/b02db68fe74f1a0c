@@ -1,0 +1,2 @@
+go test fuzz v1
+string("{\"rrnAme\":\"www.eXAmple.Com \",\"rrtYpe\":\"A\",\"time_first\":1000000000}\n{\"rrnAme\":\"0\",\"rrtYpe\":\"CNAME\",\"rdAtA\":\"www.eXAmple.Com\",\"time_lAst\":700000000}")
