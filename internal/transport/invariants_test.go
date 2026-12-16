@@ -518,6 +518,7 @@ func TestNothingLetsACallerChooseWhereASourceIsAsked(t *testing.T) {
 	}{
 		{reflect.TypeOf(&Sources{}), "Fetch", []reflect.Kind{reflect.Interface, reflect.String}},
 		{reflect.TypeOf(&Sources{}), "Names", nil},
+		{reflect.TypeOf(&Sources{}), "Subject", nil},
 		{reflect.TypeOf(&Layer{}), "Sources", []reflect.Kind{reflect.Struct}},
 	} {
 		m, ok := c.recv.MethodByName(c.name)
@@ -538,7 +539,7 @@ func TestNothingLetsACallerChooseWhereASourceIsAsked(t *testing.T) {
 	for i := range st.NumMethod() {
 		exported = append(exported, st.Method(i).Name)
 	}
-	if strings.Join(exported, ",") != "Fetch,Names" {
-		t.Errorf("Sources has the methods %v, want only Fetch and Names", exported)
+	if strings.Join(exported, ",") != "Fetch,Names,Subject" {
+		t.Errorf("Sources has the methods %v, want only Fetch, Names and Subject (which only reads)", exported)
 	}
 }

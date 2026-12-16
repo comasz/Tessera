@@ -213,6 +213,11 @@ func (l *Layer) Sources(c PassiveCheck) (*Sources, error) {
 	return s, nil
 }
 
+// Subject is the domain every lookup through s is about, as the transport
+// normalised it. A collector reads it from here instead of keeping a copy, so
+// what is asked and what an answer is judged against cannot differ.
+func (s *Sources) Subject() string { return s.subject }
+
 // Names lists the sources that can be asked, in order.
 func (s *Sources) Names() []string {
 	names := make([]string, 0, len(s.clients))
