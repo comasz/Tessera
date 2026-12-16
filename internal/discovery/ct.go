@@ -31,6 +31,9 @@ type Skipped struct {
 	Invalid int
 	// Dropped is new names left out because the candidate limit was reached.
 	Dropped int
+	// Unsupported is records of a kind that does not name a host, such as a
+	// text or start-of-authority record.
+	Unsupported int
 }
 
 // Result is what a parser took from one answer.

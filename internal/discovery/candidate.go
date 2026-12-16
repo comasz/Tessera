@@ -15,6 +15,9 @@ type Source string
 const (
 	// SourceCT is a certificate transparency log or an aggregator of them.
 	SourceCT Source = "certificate-transparency"
+	// SourcePassiveDNS is a passive DNS service: a database of answers that
+	// resolvers saw, kept by somebody other than the target.
+	SourcePassiveDNS Source = "passive-dns"
 )
 
 // Status says how far a candidate has been confirmed.
@@ -39,6 +42,25 @@ type Candidate struct {
 	// Latest describes the newest certificate (by start of validity) that
 	// names this host. Fields the source did not give are zero.
 	Latest CertEvidence
+	// Observations is how many passive DNS records in the answer name this
+	// host.
+	Observations int
+	// DNS is what those records show. It is empty for a candidate that came
+	// from certificate transparency.
+	DNS DNSEvidence
+}
+
+// DNSEvidence is what passive DNS records show about a name. It never holds
+// an address: the addresses a third party saw are not shown as facts about the
+// target, and nothing in this package resolves or contacts them.
+type DNSEvidence struct {
+	// FirstSeen and LastSeen bound when the source saw the name, in UTC. They
+	// are zero when the source gave no usable time.
+	FirstSeen, LastSeen time.Time
+	// Roles says how records named the host, sorted: the record types that
+	// carry it as their owner ("A", "AAAA", "CNAME") and the types that point
+	// at it ("CNAME target", "MX target", "NS target").
+	Roles []string
 }
 
 // CertEvidence is what a certificate record shows about a name. It is shown to
