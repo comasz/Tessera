@@ -280,6 +280,47 @@ func TestASourceIsListedByNameAndHost(t *testing.T) {
 	}
 }
 
+func TestEveryKnownSourceCanBeListedAndTheNamesAreExactlyThese(t *testing.T) {
+	// The names are part of the file format, so a rename is a break for every
+	// operator who has listed one.
+	if got := strings.Join(KnownSources(), ","); got != "certificate-transparency,passive-dns" {
+		t.Fatalf("known sources = %s", got)
+	}
+	if SourcePassiveDNS != "passive-dns" || SourceCertificateTransparency != "certificate-transparency" {
+		t.Fatalf("the names are %q and %q", SourceCertificateTransparency, SourcePassiveDNS)
+	}
+	both := `{"discovery":{"sources":{"certificate-transparency":"ct.example.net","passive-dns":"pdns.example.net"}}}`
+	s, err := Parse(strings.NewReader(both))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Discovery.Sources[SourcePassiveDNS] != "pdns.example.net" || len(s.Discovery.Sources) != 2 {
+		t.Fatalf("sources = %v", s.Discovery.Sources)
+	}
+	// The same host rules apply to every name: the passive DNS source cannot be
+	// pointed at an address, a URL or a name in another case either.
+	for host, want := range map[string]string{
+		"https://pdns.example.net": "scheme",
+		"192.0.2.10":               "not by IP address",
+		"PDNS.example.net":         "lower case",
+		"pdns.example.net.":        "trailing dot",
+		"":                         "name the host",
+	} {
+		doc := `{"discovery":{"sources":{"passive-dns":"` + host + `"}}}`
+		_, err := Parse(strings.NewReader(doc))
+		if err == nil || !strings.Contains(err.Error(), "discovery.sources.passive-dns") || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: error = %v, want it to name the setting and mention %q", host, err, want)
+		}
+	}
+	// Names are matched exactly.
+	for _, name := range []string{"Passive-DNS", "passive_dns", "passive" + "dns", "passive-dns "} {
+		doc := `{"discovery":{"sources":{"` + name + `":"pdns.example.net"}}}`
+		if _, err := Parse(strings.NewReader(doc)); err == nil {
+			t.Errorf("the source name %q was accepted", name)
+		}
+	}
+}
+
 func TestTheRefusalOfASourceSaysWhichOneAndWhy(t *testing.T) {
 	_, err := Parse(strings.NewReader(`{"discovery":{"sources":{"certificate-transparency":"https://ct.example.net"}}}`))
 	if err == nil || !strings.Contains(err.Error(), "discovery.sources.certificate-transparency") || !strings.Contains(err.Error(), "scheme") {

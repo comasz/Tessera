@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/comasz/tessera/internal/authz"
@@ -23,14 +24,24 @@ type FixtureOptions struct {
 	// SourceAddr is the address the source's host resolves to, in place of a
 	// documentation address.
 	SourceAddr string
+	// Sources names the kinds of source to list, all on the one host. The
+	// default is the certificate transparency source alone.
+	Sources []string
 }
 
-// NewSourceFixture lists one certificate transparency source, whose host
-// resolves to a documentation address, under a warrant at the passive tier for
-// scope.
+// NewSourceFixture lists a source (by default the certificate transparency one)
+// whose host resolves to a documentation address, under a warrant at the
+// passive tier for scope.
 func NewSourceFixture(t testing.TB, scope []string, o FixtureOptions) *SourceFixture {
 	t.Helper()
 	var opts []envOption
+	if len(o.Sources) > 0 {
+		listed := map[string]string{}
+		for _, name := range o.Sources {
+			listed[name] = srcHost
+		}
+		opts = append(opts, withSettings(func(s *settings.Settings) { s.Discovery.Sources = listed }))
+	}
 	if o.MaxBody > 0 {
 		opts = append(opts, withSettings(func(s *settings.Settings) { s.HTTP.MaxBodyBytes = o.MaxBody }))
 	}
@@ -43,6 +54,30 @@ func NewSourceFixture(t testing.TB, scope []string, o FixtureOptions) *SourceFix
 // Serve makes the source answer every request with the status and body.
 func (f *SourceFixture) Serve(status int, body string) {
 	f.se.route(f.se.serveTLS(f.seen.handler(status, body)))
+}
+
+// ServeByPath makes the source answer 200 with the body for the path of the
+// request, and 404 for any other path.
+func (f *SourceFixture) ServeByPath(bodies map[string]string) {
+	f.se.route(f.se.serveTLS(func(w http.ResponseWriter, r *http.Request) {
+		f.seen.note(r)
+		body, ok := bodies[r.URL.Path]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+}
+
+// Asked lists what the stand-in server was sent, as "METHOD path?query" in the
+// order it arrived.
+func (f *SourceFixture) Asked() []string {
+	var out []string
+	for _, r := range f.seen.all() {
+		out = append(out, r.method+" "+r.path+"?"+r.query)
+	}
+	return out
 }
 
 // Sources returns the layer's sources for one subject under warrant w-1.

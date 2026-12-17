@@ -144,3 +144,165 @@ func TestLimitsComeFromTheSettings(t *testing.T) {
 		t.Errorf("limits = %+v for %+v", lim, d)
 	}
 }
+
+func pdnsAnswer(body string, truncated bool) *transport.SourceAnswer {
+	return &transport.SourceAnswer{Source: settings.SourcePassiveDNS, Body: []byte(body), Truncated: truncated}
+}
+
+func TestThePassiveDNSCandidateSourceIsTheSettingsName(t *testing.T) {
+	if string(SourcePassiveDNS) != settings.SourcePassiveDNS {
+		t.Errorf("SourcePassiveDNS = %q, settings name = %q", SourcePassiveDNS, settings.SourcePassiveDNS)
+	}
+}
+
+func TestCollectPassiveDNSAsksThePassiveDNSSourceAndParsesTheAnswer(t *testing.T) {
+	a := &fakeAsker{subject: "example.com", answer: pdnsAnswer(
+		`{"rrname":"www.example.com.","rrtype":"A","rdata":"192.0.2.10","time_first":1704067200,"time_last":1706745600}
+{"rrname":"example.com.","rrtype":"MX","rdata":"10 mail.example.com.","time_first":1704067200,"time_last":1704067200}
+{"rrname":"example.com.","rrtype":"MX","rdata":"20 relay.example.org.","time_first":1704067200,"time_last":1704067200}
+{"rrname":"www.example.org.","rrtype":"A","rdata":"192.0.2.11"}
+`, false)}
+	res, err := CollectPassiveDNS(t.Context(), a, testLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.asked) != 1 || a.asked[0] != settings.SourcePassiveDNS {
+		t.Fatalf("asked %v", a.asked)
+	}
+	var names []string
+	for _, c := range res.Candidates {
+		names = append(names, c.Name)
+		if c.Status != StatusUnverified || c.Source != SourcePassiveDNS {
+			t.Errorf("candidate %+v", c)
+		}
+	}
+	// The owner of the A record and the target of the first MX record are
+	// candidates. The address is not kept, the relay under another domain is not
+	// at or below the subject, and the record of another domain is outside.
+	if got := strings.Join(names, ","); got != "mail.example.com,www.example.com" {
+		t.Errorf("names = %s", got)
+	}
+	if res.Skipped.Outside != 2 || res.Truncated {
+		t.Errorf("result = %+v", res)
+	}
+	for _, c := range res.Candidates {
+		if strings.Contains(c.Name, "192.0.2") || strings.Contains(strings.Join(c.DNS.Roles, " "), "192.0.2") {
+			t.Errorf("an address was kept: %+v", c)
+		}
+	}
+}
+
+func TestEachCollectorAsksItsOwnSourceAndOnlyAcceptsItsAnswer(t *testing.T) {
+	collectors := map[string]struct {
+		collect func(context.Context, Asker, Limits) (Result, error)
+		source  string
+		other   string
+		body    string
+	}{
+		"certificate transparency": {CollectCT, settings.SourceCertificateTransparency, settings.SourcePassiveDNS, `[{"name_value":"www.example.com"}]`},
+		"passive dns":              {CollectPassiveDNS, settings.SourcePassiveDNS, settings.SourceCertificateTransparency, `{"rrname":"www.example.com.","rrtype":"A","rdata":"192.0.2.10"}`},
+	}
+	for name, c := range collectors {
+		t.Run(name, func(t *testing.T) {
+			a := &fakeAsker{subject: "example.com", answer: &transport.SourceAnswer{Source: c.source, Body: []byte(c.body)}}
+			if res, err := c.collect(t.Context(), a, testLimits); err != nil || len(res.Candidates) != 1 {
+				t.Fatalf("result = %+v, err = %v", res, err)
+			}
+			if len(a.asked) != 1 || a.asked[0] != c.source {
+				t.Fatalf("asked %v, want only %s", a.asked, c.source)
+			}
+
+			// An answer that says it comes from the other source is not read, even
+			// though its body would parse.
+			a = &fakeAsker{subject: "example.com", answer: &transport.SourceAnswer{Source: c.other, Body: []byte(c.body)}}
+			res, err := c.collect(t.Context(), a, testLimits)
+			if err == nil || len(res.Candidates) != 0 {
+				t.Fatalf("an answer from %s was taken: %+v, err = %v", c.other, res, err)
+			}
+		})
+	}
+}
+
+func TestEachCollectorRefusesTheOtherKindOfAnswer(t *testing.T) {
+	// A source that answers in the wrong form, or an error page, must not look
+	// like "nothing found".
+	ct := `[{"name_value":"www.example.com"}]`
+	pdns := `{"rrname":"www.example.com.","rrtype":"A","rdata":"192.0.2.10"}` + "\n"
+	for name, c := range map[string]struct {
+		got    func(context.Context, Asker, Limits) (Result, error)
+		answer *transport.SourceAnswer
+	}{
+		"passive dns given a list of certificates": {CollectPassiveDNS, pdnsAnswer(ct, false)},
+		"passive dns given a page of markup":       {CollectPassiveDNS, pdnsAnswer(`<html>Too many requests</html>`, false)},
+		"passive dns given a JSON error":           {CollectPassiveDNS, pdnsAnswer(`{"error":"rate limited"}`, false)},
+		"passive dns given plain text":             {CollectPassiveDNS, pdnsAnswer("rate limited\ntry later\n", false)},
+		"passive dns given no answer":              {CollectPassiveDNS, nil},
+		"certificates given passive dns records":   {CollectCT, ctAnswer(pdns, false)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			res, err := c.got(t.Context(), &fakeAsker{subject: "example.com", answer: c.answer}, testLimits)
+			if err == nil {
+				t.Fatalf("no error; result = %+v", res)
+			}
+			if len(res.Candidates) != 0 {
+				t.Errorf("candidates alongside an error: %+v", res.Candidates)
+			}
+		})
+	}
+}
+
+func TestAnEmptyPassiveDNSAnswerIsAnEmptyResult(t *testing.T) {
+	// The source knows nothing about the domain. That is an answer, not an error;
+	// it differs from an answer that is not records at all.
+	for _, body := range []string{"", "\n", " \n\n"} {
+		res, err := CollectPassiveDNS(t.Context(), &fakeAsker{subject: "example.com", answer: pdnsAnswer(body, false)}, testLimits)
+		if err != nil || len(res.Candidates) != 0 || res.Truncated {
+			t.Errorf("%q: result = %+v, err = %v", body, res, err)
+		}
+	}
+}
+
+func TestACutPassiveDNSAnswerMarksTheResultTruncated(t *testing.T) {
+	whole := `{"rrname":"www.example.com.","rrtype":"A","rdata":"192.0.2.10"}` + "\n"
+	// The body ends in the middle of a record.
+	a := &fakeAsker{subject: "example.com", answer: pdnsAnswer(whole+`{"rrname":"mail.example.com.","rrt`, true)}
+	res, err := CollectPassiveDNS(t.Context(), a, testLimits)
+	if err != nil || !res.Truncated || len(res.Candidates) != 1 {
+		t.Errorf("result = %+v, err = %v", res, err)
+	}
+	// The body ends after a whole record: the transport's flag still shows.
+	a.answer = pdnsAnswer(whole, true)
+	res, err = CollectPassiveDNS(t.Context(), a, testLimits)
+	if err != nil || !res.Truncated || len(res.Candidates) != 1 {
+		t.Errorf("result = %+v, err = %v", res, err)
+	}
+	// Without the flag, a whole answer is not marked.
+	a.answer = pdnsAnswer(whole, false)
+	if res, err = CollectPassiveDNS(t.Context(), a, testLimits); err != nil || res.Truncated {
+		t.Errorf("result = %+v, err = %v", res, err)
+	}
+}
+
+func TestAPassiveDNSRefusalIsPassedOnAndNothingIsParsed(t *testing.T) {
+	refused := errors.Join(transport.ErrRefused, errors.New("the warrant has ended"))
+	a := &fakeAsker{subject: "example.com", err: refused,
+		answer: pdnsAnswer(`{"rrname":"www.example.com.","rrtype":"A","rdata":"192.0.2.10"}`, false)}
+	res, err := CollectPassiveDNS(t.Context(), a, testLimits)
+	if !errors.Is(err, transport.ErrRefused) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(res.Candidates) != 0 {
+		t.Errorf("candidates from a refused lookup: %+v", res)
+	}
+}
+
+func TestThePassiveDNSSubjectComesFromTheAskerAndLimitsAreChecked(t *testing.T) {
+	a := &fakeAsker{subject: "example.com", answer: pdnsAnswer(`{"rrname":"a.example.net.","rrtype":"A","rdata":"192.0.2.10"}`, false)}
+	res, err := CollectPassiveDNS(t.Context(), a, testLimits)
+	if err != nil || len(res.Candidates) != 0 || res.Skipped.Outside != 1 {
+		t.Errorf("result = %+v, err = %v", res, err)
+	}
+	if _, err := CollectPassiveDNS(t.Context(), a, Limits{}); err == nil {
+		t.Error("zero limits were accepted")
+	}
+}

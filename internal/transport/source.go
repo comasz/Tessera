@@ -74,6 +74,18 @@ var sourceShapes = map[string]sourceShape{
 		},
 		accept: "application/json",
 	},
+	// A passive DNS search in the common output format: every record the
+	// database holds for a name below the subject, one JSON object per line. The
+	// shape is Tessera's own and deliberately plain; the operator points it at a
+	// server that answers it (their own store, or a small gateway in front of a
+	// service), and no credential is sent with it.
+	settings.SourcePassiveDNS: {
+		path: "/pdns/query",
+		query: func(subject string) url.Values {
+			return url.Values{"name": {"*." + subject}}
+		},
+		accept: "application/x-ndjson",
+	},
 }
 
 // sourceServer is one allow-listed source: where it is and what it is asked.
