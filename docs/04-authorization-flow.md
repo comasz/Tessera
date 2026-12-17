@@ -123,13 +123,23 @@ A passive check sends nothing to the target. It asks somebody else, such as a ce
 {
   "discovery": {
     "sources": {
-      "certificate-transparency": "ct.example.net"
+      "certificate-transparency": "ct.example.net",
+      "passive-dns": "pdns.example.net"
     }
   }
 }
 ```
 
 The default is no source, so nothing is asked until a server is listed. A host is a plain lower-case name (no scheme, port, path, credentials or address), always reached over HTTPS on port 443, and the file is refused at start-up if it is anything else or if the source name is not one Tessera knows. A collector gives the transport a warrant, a run, the domain the lookup is about and the name of a source. It never gives a URL, a path, a query or a header: the request is a fixed GET built by the transport from the domain, and the enforcer sends that one URL and nothing else. The domain has to be a plain ASCII name of at least two labels, so it cannot carry a port, a path, a query or an address into the request.
+
+**The questions are fixed.** Each source name stands for one question, written in the transport. With `example.com` as the domain:
+
+| Source | Request | Asks for | The answer is |
+| --- | --- | --- | --- |
+| `certificate-transparency` | `GET /?q=%25.example.com&output=json` | `application/json` | a JSON list of certificate records |
+| `passive-dns` | `GET /pdns/query?name=%2A.example.com` | `application/x-ndjson` | one JSON record per line: `rrname`, `rrtype`, `rdata`, `time_first`, `time_last` |
+
+The shapes are Tessera's own and kept plain, so the server listed for a source is one that answers them: a store the operator runs, or a small gateway in front of a service. Nothing else is sent with them, no key or token included. A service that needs a credential cannot be listed until sending one has been designed and reviewed as a change of its own. Several sources may share one host; each has its own request and the transport admits only that one, so the client for one cannot be made to ask the question of another. They share the host's rate limits. Every kind of source gets the same refusals, and the tests run each one for every source name the settings know.
 
 **The warrant is asked about the domain, first.** The lookup takes its rate-limit slot, then the engine decides it, as a passive lookup about the domain, before the source's name is looked up. The tier is passive whatever the warrant permits, so a lookup can never run at a higher one. The decision is refused, and recorded, if the warrant does not cover the domain, is not active, or is revoked. It is refused too if the warrant covers the source's own host name, because asking it would then be contacting the target. The domain's own hosts are never looked up or contacted.
 
