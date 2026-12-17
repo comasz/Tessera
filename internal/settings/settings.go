@@ -167,10 +167,17 @@ type DiscoverySettings struct {
 // a domain, which host names have had certificates issued under it.
 const SourceCertificateTransparency = "certificate-transparency"
 
+// SourcePassiveDNS names a passive DNS search: given a domain, the records a
+// database of resolver answers holds for names below it, one JSON record per
+// line.
+const SourcePassiveDNS = "passive-dns"
+
 // KnownSources lists the source names discovery.sources accepts. A name is a
 // kind of question the transport knows how to put to a server, so a name it
 // does not know cannot be configured.
-func KnownSources() []string { return []string{SourceCertificateTransparency} }
+func KnownSources() []string {
+	return []string{SourceCertificateTransparency, SourcePassiveDNS}
+}
 
 // CheckSettings are check defaults and thresholds.
 type CheckSettings struct {

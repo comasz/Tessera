@@ -811,7 +811,6 @@ func FuzzNormalizeSubject(f *testing.F) {
 	} {
 		f.Add(s)
 	}
-	srv := sourceServer{host: srcHost, shape: sourceShapes[srcName]}
 	f.Fuzz(func(t *testing.T, s string) {
 		got, err := normalizeSubject(s)
 		if err != nil {
@@ -831,11 +830,27 @@ func FuzzNormalizeSubject(f *testing.F) {
 		if _, err := netip.ParseAddr(got); err == nil {
 			t.Fatalf("%q was accepted as the address %q", s, got)
 		}
-		b := newSourceBinding(srcName, srv, got)
-		u, err := url.Parse(b.target)
-		if err != nil || u.Scheme != "https" || u.Host != srcHost || u.Path != "/" || u.User != nil || u.Fragment != "" ||
-			u.Query().Get("q") != "%."+got || len(u.Query()) != 2 {
-			t.Fatalf("%q builds %q", got, b.target)
+		// Every kind of source builds a URL the subject cannot steer: same scheme,
+		// host and path whatever it is, and every parameter reads back whole.
+		for name, shape := range sourceShapes {
+			b := newSourceBinding(name, sourceServer{host: srcHost, shape: shape}, got)
+			u, err := url.Parse(b.target)
+			if err != nil || u.Scheme != "https" || u.Host != srcHost || u.Path != shape.path || u.User != nil ||
+				u.Fragment != "" || u.Opaque != "" {
+				t.Fatalf("%s: %q builds %q", name, got, b.target)
+			}
+			own := shape.query(got)
+			if len(u.Query()) != len(own) {
+				t.Fatalf("%s: %q builds %q", name, got, b.target)
+			}
+			for k, v := range own {
+				if back := u.Query()[k]; len(back) != 1 || back[0] != v[0] {
+					t.Fatalf("%s: %q builds %q, parameter %s reads back as %q", name, got, b.target, k, back)
+				}
+			}
+		}
+		if q := newSourceBinding(srcName, sourceServer{host: srcHost, shape: sourceShapes[srcName]}, got); !strings.Contains(q.target, "q=%25.") {
+			t.Fatalf("%q builds %q", got, q.target)
 		}
 	})
 }
