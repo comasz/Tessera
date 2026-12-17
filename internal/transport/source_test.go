@@ -96,11 +96,16 @@ type seenLog struct {
 	reqs []seenRequest
 }
 
+// note records one request the stand-in server was sent.
+func (l *seenLog) note(r *http.Request) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.reqs = append(l.reqs, seenRequest{r.Method, r.Host, r.URL.Path, r.URL.RawQuery, r.Header.Clone()})
+}
+
 func (l *seenLog) handler(status int, body string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		l.mu.Lock()
-		l.reqs = append(l.reqs, seenRequest{r.Method, r.Host, r.URL.Path, r.URL.RawQuery, r.Header.Clone()})
-		l.mu.Unlock()
+		l.note(r)
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))
 	}
