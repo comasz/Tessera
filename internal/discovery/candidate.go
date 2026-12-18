@@ -18,6 +18,9 @@ const (
 	// SourcePassiveDNS is a passive DNS service: a database of answers that
 	// resolvers saw, kept by somebody other than the target.
 	SourcePassiveDNS Source = "passive-dns"
+	// SourcePublicRecords is a public registration record for the domain, as a
+	// registry publishes it over RDAP.
+	SourcePublicRecords Source = "public-records"
 )
 
 // Status says how far a candidate has been confirmed.
@@ -48,6 +51,19 @@ type Candidate struct {
 	// DNS is what those records show. It is empty for a candidate that came
 	// from certificate transparency.
 	DNS DNSEvidence
+	// Registry is what a registration record shows. It is empty for a
+	// candidate that came from another kind of source.
+	Registry RegistryEvidence
+}
+
+// RegistryEvidence is what a registration record shows about a name. Only
+// roles are kept: the people and organisations a record lists, their contact
+// details and the addresses it gives for name servers are never read.
+type RegistryEvidence struct {
+	// Roles says how the record names the host, sorted: "registered domain"
+	// for the domain the record is about and "name server" for a server it
+	// lists as serving the domain.
+	Roles []string
 }
 
 // DNSEvidence is what passive DNS records show about a name. It never holds
