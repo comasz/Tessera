@@ -55,6 +55,18 @@ func CollectPassiveDNS(ctx context.Context, a Asker, lim Limits) (Result, error)
 	return collect(ctx, a, settings.SourcePassiveDNS, ParsePassiveDNS, lim)
 }
 
+// CollectPublicRecords asks the public records source about the asker's subject
+// and turns the registration record into unverified candidates, under the same
+// rules as the other collectors: the transport decides and records the lookup,
+// a refusal returns nothing, a cut answer is marked Truncated, and an answer
+// that is not a registration record for exactly this domain is an error. The
+// record can carry personal data, so only the domain and the name servers at or
+// below it are read; nothing else in it is kept, and nothing it names is
+// resolved or contacted.
+func CollectPublicRecords(ctx context.Context, a Asker, lim Limits) (Result, error) {
+	return collect(ctx, a, settings.SourcePublicRecords, ParsePublicRecord, lim)
+}
+
 // collect is the one way an answer becomes a result, so every source is held to
 // the same checks: the subject is read from the asker, the answer must come
 // from the source that was asked, and a cut answer is marked whatever the

@@ -360,13 +360,14 @@ func TestAPassiveDNSAnswerInTheWrongFormIsAnErrorNotAnEmptyResult(t *testing.T) 
 	}
 }
 
-func TestCollectingFromBothSourcesIsTwoRequestsAndTwoRecords(t *testing.T) {
+func TestCollectingFromEverySourceIsOneRequestAndOneRecordEach(t *testing.T) {
 	f := transport.NewSourceFixture(t, []string{"example.com"}, transport.FixtureOptions{
-		Sources: []string{settings.SourceCertificateTransparency, settings.SourcePassiveDNS},
+		Sources: settings.KnownSources(),
 	})
 	f.ServeByPath(map[string]string{
-		"/":           `[{"name_value":"www.example.com\nct-only.example.com"}]`,
-		"/pdns/query": pdnsOK,
+		"/":                        `[{"name_value":"www.example.com\nct-only.example.com"}]`,
+		"/pdns/query":              pdnsOK,
+		"/rdap/domain/example.com": rdapOK,
 	})
 	s := f.Sources("example.com")
 
@@ -378,28 +379,32 @@ func TestCollectingFromBothSourcesIsTwoRequestsAndTwoRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pr, err := discovery.CollectPublicRecords(t.Context(), s, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got := names(ct); got != "ct-only.example.com,www.example.com" {
 		t.Errorf("certificate candidates = %s", got)
 	}
 	if got := names(pd); got != "mail.example.com,www.example.com" {
 		t.Errorf("passive DNS candidates = %s", got)
 	}
+	if got := names(pr); got != "example.com,ns1.example.com,ns2.example.com" {
+		t.Errorf("registration candidates = %s", got)
+	}
 	// Each came from the source that said it.
-	for _, c := range ct.Candidates {
-		if c.Source != discovery.SourceCT {
-			t.Errorf("%s came from %s", c.Name, c.Source)
+	for source, res := range map[discovery.Source]discovery.Result{discovery.SourceCT: ct, discovery.SourcePassiveDNS: pd, discovery.SourcePublicRecords: pr} {
+		for _, c := range res.Candidates {
+			if c.Source != source {
+				t.Errorf("%s came from %s, want %s", c.Name, c.Source, source)
+			}
 		}
 	}
-	for _, c := range pd.Candidates {
-		if c.Source != discovery.SourcePassiveDNS {
-			t.Errorf("%s came from %s", c.Name, c.Source)
-		}
-	}
-	want := "GET /?output=json&q=%25.example.com;GET /pdns/query?name=%2A.example.com"
+	want := "GET /?output=json&q=%25.example.com;GET /pdns/query?name=%2A.example.com;GET /rdap/domain/example.com?"
 	if got := strings.Join(f.Asked(), ";"); got != want {
 		t.Errorf("the source was asked %q, want %q", got, want)
 	}
-	if len(f.Dials()) != 2 || len(f.Lookups()) != 2 {
+	if len(f.Dials()) != 3 || len(f.Lookups()) != 3 {
 		t.Errorf("dials %v, lookups %v", f.Dials(), f.Lookups())
 	}
 	for _, l := range f.Lookups() {
@@ -408,12 +413,325 @@ func TestCollectingFromBothSourcesIsTwoRequestsAndTwoRecords(t *testing.T) {
 		}
 	}
 	recs := f.Records()
-	if len(recs) != 2 {
+	if len(recs) != 3 {
 		t.Fatalf("records = %+v", recs)
 	}
-	for i, source := range []string{"source certificate-transparency", "source passive-dns"} {
+	for i, source := range []string{"source certificate-transparency", "source passive-dns", "source public-records"} {
 		if recs[i].Entry.Outcome != authz.OutcomeAllowed || recs[i].Entry.Target != "example.com" || !strings.Contains(recs[i].Entry.Detail, source) {
 			t.Errorf("record %d = %+v", i, recs[i].Entry)
 		}
+	}
+}
+
+// The same path for public records: the real layer, engine and audit log, the
+// collector, and a local server that plays a source of registration records.
+
+func rdapFixture(t *testing.T, scope []string, o transport.FixtureOptions) *transport.SourceFixture {
+	t.Helper()
+	o.Sources = []string{settings.SourcePublicRecords}
+	return transport.NewSourceFixture(t, scope, o)
+}
+
+// rdapOK is a registration record as a registry would publish it, with the
+// parts that must never be kept: a registrant's contact details, name server
+// addresses, links and notices.
+const rdapOK = `{
+  "objectClassName": "domain",
+  "handle": "EXAMPLE-1",
+  "ldhName": "example.com",
+  "status": ["active"],
+  "entities": [{
+    "objectClassName": "entity", "handle": "REG-1", "roles": ["registrant"],
+    "vcardArray": ["vcard", [["version", {}, "text", "4.0"], ["fn", {}, "text", "Example Registrant"],
+      ["email", {}, "text", "registrant@example.com"], ["tel", {"type": "voice"}, "uri", "tel:+1-555-0100"],
+      ["adr", {}, "text", ["", "", "1 Example Street", "Exampletown", "", "00000", "Exampleland"]]]]
+  }],
+  "nameservers": [
+    {"objectClassName": "nameserver", "ldhName": "NS1.EXAMPLE.COM", "ipAddresses": {"v4": ["192.0.2.53"], "v6": ["2001:db8::53"]}},
+    {"objectClassName": "nameserver", "ldhName": "ns2.example.com"},
+    {"objectClassName": "nameserver", "ldhName": "ns.example.org"}
+  ],
+  "links": [{"rel": "self", "href": "https://rdap.example.net/domain/example.com"}],
+  "notices": [{"title": "Terms", "description": ["Example terms of use."]}]
+}`
+
+// personal is what a record says about people. None of it may come out of a
+// collection, in a candidate, an error or the audit log.
+var personal = []string{"Example Registrant", "registrant@example.com", "+1-555-0100", "1 Example Street", "Exampletown", "REG-1", "EXAMPLE-1"}
+
+func nothingPersonal(t *testing.T, where string, text string) {
+	t.Helper()
+	for _, p := range personal {
+		if strings.Contains(strings.ToLower(text), strings.ToLower(p)) {
+			t.Errorf("%s carries %q: %s", where, p, text)
+		}
+	}
+}
+
+func TestAPublicRecordsCollectionMakesOneRequestAndOneRecord(t *testing.T) {
+	f := rdapFixture(t, []string{"example.com"}, transport.FixtureOptions{})
+	f.Serve(200, rdapOK)
+
+	res, err := discovery.CollectPublicRecords(t.Context(), f.Sources("example.com"), limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := names(res); got != "example.com,ns1.example.com,ns2.example.com" {
+		t.Errorf("candidates = %s", got)
+	}
+	if res.Skipped.Outside != 1 || res.Truncated {
+		t.Errorf("result = %+v", res)
+	}
+	for _, c := range res.Candidates {
+		if c.Status != discovery.StatusUnverified || c.Source != discovery.SourcePublicRecords || len(c.Registry.Roles) == 0 {
+			t.Errorf("candidate = %+v", c)
+		}
+	}
+	nothingPersonal(t, "the result", fmt.Sprintf("%+v", res))
+
+	// The one fixed question, the one connection, the one lookup (the source's).
+	if got := strings.Join(f.Asked(), ";"); got != "GET /rdap/domain/example.com?" {
+		t.Errorf("the source was asked %q", got)
+	}
+	if f.Requests() != 1 || len(f.Dials()) != 1 {
+		t.Errorf("requests = %d, dials = %v", f.Requests(), f.Dials())
+	}
+	if l := f.Lookups(); len(l) != 1 || l[0] != "ct.example.com" {
+		t.Errorf("looked up %v", l)
+	}
+	recs := f.Records()
+	if len(recs) != 1 || recs[0].Entry.Outcome != authz.OutcomeAllowed || recs[0].Entry.Target != "example.com" ||
+		recs[0].Entry.Tier != "passive" || recs[0].Entry.Detail != "source public-records: GET https://ct.example.com/rdap/domain/example.com" {
+		t.Fatalf("records = %+v", recs)
+	}
+	nothingPersonal(t, "the audit record", fmt.Sprintf("%+v", recs[0].Entry))
+}
+
+func TestWhatARegistrationRecordSaysNeverLeadsAnywhere(t *testing.T) {
+	f := rdapFixture(t, []string{"example.com"}, transport.FixtureOptions{})
+	// A hostile record: name servers that are loopback, metadata and private
+	// addresses as names, a look-alike, a wildcard, a URL, a name under another
+	// domain that starts like ours; addresses in every place a record has one;
+	// links and remarks that point at the metadata service; and the personal
+	// details a record normally carries.
+	f.Serve(200, `{
+  "objectClassName": "domain", "ldhName": "example.com",
+  "entities": [{"objectClassName": "entity", "handle": "REG-1", "roles": ["registrant"],
+    "vcardArray": ["vcard", [["fn", {}, "text", "Example Registrant"], ["email", {}, "text", "registrant@example.com"],
+      ["tel", {}, "uri", "tel:+1-555-0100"], ["adr", {}, "text", ["", "", "1 Example Street", "Exampletown"]]]],
+    "links": [{"rel": "about", "href": "http://169.254.169.254/latest/meta-data/"}]}],
+  "nameservers": [
+    {"ldhName": "ns1.example.com", "ipAddresses": {"v4": ["169.254.169.254", "10.0.0.1", "127.0.0.1"], "v6": ["::1", "fe80::1"]}},
+    {"ldhName": "169.254.169.254"}, {"ldhName": "localhost"}, {"ldhName": "badexample.com"}, {"ldhName": "*.example.com"},
+    {"ldhName": "http://169.254.169.254/.example.com"}, {"ldhName": "ns.example.com.evil.example.net"},
+    {"ldhName": "example.com:8443"}, {"ldhName": "ns2.example.com", "links": [{"href": "http://10.0.0.1/"}]}],
+  "links": [{"rel": "self", "href": "http://127.0.0.1:8080/domain/example.com"}],
+  "remarks": [{"description": ["visit http://192.0.2.7/ for the contact Example Registrant"]}],
+  "notices": [{"links": [{"href": "http://[::1]/terms"}]}]
+}`)
+
+	res, err := discovery.CollectPublicRecords(t.Context(), f.Sources("example.com"), limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := names(res); got != "example.com,ns1.example.com,ns2.example.com" {
+		t.Errorf("candidates = %s", got)
+	}
+	nothingPersonal(t, "the result", fmt.Sprintf("%+v", res))
+	// Still one request, one connection, one lookup, one record: nothing the
+	// record names, as a host or as an address, was resolved or contacted.
+	if f.Requests() != 1 || len(f.Dials()) != 1 || len(f.Lookups()) != 1 || len(f.Records()) != 1 {
+		t.Errorf("requests %d, dials %v, lookups %v, records %d", f.Requests(), f.Dials(), f.Lookups(), len(f.Records()))
+	}
+	for _, d := range f.Dials() {
+		if d != "192.0.2.50:443" {
+			t.Errorf("connected to %s", d)
+		}
+	}
+	nothingPersonal(t, "the audit record", fmt.Sprintf("%+v", f.Records()))
+}
+
+func TestACutRegistrationRecordIsReadAsFarAsItGoes(t *testing.T) {
+	// The record says who it is about, then a long run of contacts, then the name
+	// servers. The size limit cuts it in the contacts: the domain is kept, the
+	// name servers that were never read are not, and the result says it was cut.
+	f := rdapFixture(t, []string{"example.com"}, transport.FixtureOptions{MaxBody: 1024})
+	var b strings.Builder
+	b.WriteString(`{"objectClassName":"domain","ldhName":"example.com","entities":[`)
+	for i := range 200 {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"objectClassName":"entity","handle":"REG-%d","roles":["registrant"]}`, i)
+	}
+	b.WriteString(`],"nameservers":[{"ldhName":"ns1.example.com"}]}`)
+	f.Serve(200, b.String())
+
+	res, err := discovery.CollectPublicRecords(t.Context(), f.Sources("example.com"), limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := names(res); !res.Truncated || got != "example.com" {
+		t.Errorf("truncated = %v, candidates = %s", res.Truncated, got)
+	}
+	nothingPersonal(t, "the result", fmt.Sprintf("%+v", res))
+
+	// Cut before the record says which domain it is about: nothing is filed, and
+	// that is not an error.
+	f = rdapFixture(t, []string{"example.com"}, transport.FixtureOptions{MaxBody: 1024})
+	f.Serve(200, `{"remarks":[{"description":["`+strings.Repeat("x", 5000)+`"]}],"objectClassName":"domain","ldhName":"example.com"}`)
+	res, err = discovery.CollectPublicRecords(t.Context(), f.Sources("example.com"), limits)
+	if err != nil || !res.Truncated || len(res.Candidates) != 0 {
+		t.Errorf("cut early: result %+v, err = %v", res, err)
+	}
+
+	// Cut inside the list of name servers: every candidate is a whole name.
+	f = rdapFixture(t, []string{"example.com"}, transport.FixtureOptions{MaxBody: 1024})
+	b.Reset()
+	b.WriteString(`{"objectClassName":"domain","ldhName":"example.com","nameservers":[`)
+	for i := range 200 {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"ldhName":"ns%d.example.com"}`, i)
+	}
+	b.WriteString("]}")
+	f.Serve(200, b.String())
+	res, err = discovery.CollectPublicRecords(t.Context(), f.Sources("example.com"), limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Truncated || len(res.Candidates) < 2 || len(res.Candidates) >= 200 {
+		t.Errorf("truncated = %v, %d candidates", res.Truncated, len(res.Candidates))
+	}
+	for _, c := range res.Candidates {
+		if c.Name != "example.com" && (!strings.HasPrefix(c.Name, "ns") || !strings.HasSuffix(c.Name, ".example.com")) {
+			t.Errorf("candidate %q", c.Name)
+		}
+	}
+}
+
+func TestAPublicRecordsSubjectOutsideTheWarrantSendsNothing(t *testing.T) {
+	f := rdapFixture(t, []string{"example.com"}, transport.FixtureOptions{})
+	f.Serve(200, `{"objectClassName":"domain","ldhName":"example.net"}`)
+
+	res, err := discovery.CollectPublicRecords(t.Context(), f.Sources("example.net"), limits)
+	if !errors.Is(err, transport.ErrRefused) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(res.Candidates) != 0 || f.Requests() != 0 || len(f.Dials()) != 0 || len(f.Lookups()) != 0 {
+		t.Errorf("candidates %d, requests %d, dials %v, lookups %v", len(res.Candidates), f.Requests(), f.Dials(), f.Lookups())
+	}
+	recs := f.Records()
+	if len(recs) != 1 || recs[0].Entry.Outcome == authz.OutcomeAllowed {
+		t.Errorf("records = %+v", recs)
+	}
+}
+
+func TestAPublicRecordsSourceInsideTheWarrantOrAtAPrivateAddressIsNotAsked(t *testing.T) {
+	// Covered by the warrant: asking it would be contacting the target. Refused at
+	// the decision, before the source is looked up.
+	f := rdapFixture(t, []string{"example.com", "*.example.com"}, transport.FixtureOptions{})
+	f.Serve(200, rdapOK)
+	res, err := discovery.CollectPublicRecords(t.Context(), f.Sources("example.com"), limits)
+	if !errors.Is(err, transport.ErrRefused) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(res.Candidates) != 0 || f.Requests() != 0 || len(f.Dials()) != 0 || len(f.Lookups()) != 0 {
+		t.Errorf("candidates %d, requests %d, dials %v, lookups %v", len(res.Candidates), f.Requests(), f.Dials(), f.Lookups())
+	}
+
+	// Resolving to a private, metadata or covered address: the lookup is decided,
+	// then its address is refused, one record more and no connection.
+	for _, addr := range []string{"10.0.0.5", "169.254.169.254", "127.0.0.1", "64:ff9b::a9fe:a9fe"} {
+		f = rdapFixture(t, []string{"example.com"}, transport.FixtureOptions{SourceAddr: addr})
+		f.Serve(200, rdapOK)
+		res, err = discovery.CollectPublicRecords(t.Context(), f.Sources("example.com"), limits)
+		if !errors.Is(err, transport.ErrRefused) {
+			t.Fatalf("%s: err = %v", addr, err)
+		}
+		if len(res.Candidates) != 0 || f.Requests() != 0 || len(f.Dials()) != 0 {
+			t.Errorf("%s: candidates %d, requests %d, dials %v", addr, len(res.Candidates), f.Requests(), f.Dials())
+		}
+		recs := f.Records()
+		if len(recs) != 2 || recs[0].Entry.Outcome != authz.OutcomeAllowed || recs[1].Entry.Outcome == authz.OutcomeAllowed || recs[1].Entry.Action != "dns-recheck" {
+			t.Errorf("%s: records = %+v", addr, recs)
+		}
+	}
+}
+
+func TestAPublicRecordsErrorAnswerGivesNoCandidates(t *testing.T) {
+	for _, status := range []int{204, 301, 302, 307, 404, 429, 500} {
+		f := rdapFixture(t, []string{"example.com"}, transport.FixtureOptions{})
+		f.Serve(status, rdapOK)
+		res, err := discovery.CollectPublicRecords(t.Context(), f.Sources("example.com"), limits)
+		if !errors.Is(err, transport.ErrSourceAnswer) || len(res.Candidates) != 0 {
+			t.Errorf("status %d: err = %v, candidates = %d", status, err, len(res.Candidates))
+		}
+		if len(f.Records()) != 1 || f.Requests() != 1 {
+			t.Errorf("status %d: records %d, requests %d", status, len(f.Records()), f.Requests())
+		}
+	}
+}
+
+func TestAPublicRecordsAnswerInTheWrongFormOrAboutAnotherDomainIsAnError(t *testing.T) {
+	for name, body := range map[string]string{
+		"a list of certificates":            `[{"name_value":"www.example.com"}]`,
+		"passive DNS records":               pdnsOK,
+		"a page of markup":                  `<html>Too many requests</html>`,
+		"a JSON error":                      `{"errorCode":429,"title":"Rate limited"}`,
+		"an empty body":                     ``,
+		"a list of records":                 `[` + rdapOK + `]`,
+		"a name server object":              `{"objectClassName":"nameserver","ldhName":"ns1.example.com"}`,
+		"a record for the TLD":              `{"objectClassName":"domain","ldhName":"com"}`,
+		"a record for a sibling":            strings.Replace(rdapOK, `"ldhName": "example.com",`, `"ldhName": "example.net",`, 1),
+		"a record for a child":              strings.Replace(rdapOK, `"ldhName": "example.com",`, `"ldhName": "www.example.com",`, 1),
+		"a record twice":                    rdapOK + rdapOK,
+		"a record with its name an address": strings.Replace(rdapOK, `"ldhName": "example.com",`, `"ldhName": "192.0.2.1",`, 1),
+	} {
+		f := rdapFixture(t, []string{"example.com"}, transport.FixtureOptions{})
+		f.Serve(200, body)
+		res, err := discovery.CollectPublicRecords(t.Context(), f.Sources("example.com"), limits)
+		if err == nil || len(res.Candidates) != 0 {
+			t.Errorf("%s: err = %v, candidates = %d", name, err, len(res.Candidates))
+			continue
+		}
+		// The error says what was wrong, and never repeats the record's contents.
+		nothingPersonal(t, name+": the error", err.Error())
+		if f.Requests() != 1 || len(f.Records()) != 1 || len(f.Lookups()) != 1 {
+			t.Errorf("%s: requests %d, records %d, lookups %v", name, f.Requests(), len(f.Records()), f.Lookups())
+		}
+	}
+}
+
+func TestAPublicRecordsSourceIsAskedAboutTheSubjectOnly(t *testing.T) {
+	// The record of a domain is a path under the source. A collector for one
+	// subject can only ever put that subject there, and a subject in capitals or
+	// with a trailing dot is asked about in its plain form.
+	f := rdapFixture(t, []string{"example.com", "example.net"}, transport.FixtureOptions{})
+	f.ServeByPath(map[string]string{"/rdap/domain/example.com": rdapOK, "/rdap/domain/example.net": `{"objectClassName":"domain","ldhName":"example.net"}`})
+
+	res, err := discovery.CollectPublicRecords(t.Context(), f.Sources("Example.COM."), limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := names(res); got != "example.com,ns1.example.com,ns2.example.com" {
+		t.Errorf("candidates = %s", got)
+	}
+	if got := strings.Join(f.Asked(), ";"); got != "GET /rdap/domain/example.com?" {
+		t.Errorf("the source was asked %q", got)
+	}
+	if recs := f.Records(); len(recs) != 1 || recs[0].Entry.Target != "example.com" {
+		t.Errorf("records = %+v", recs)
+	}
+
+	// A subject that is not a plain domain never gets as far as a request.
+	for _, subject := range []string{"example.com/../example.net", "example.com?x=1", "example.com#x", "example.com%2Fx", "..", "example.com\\x", "example.net/", ""} {
+		if _, err := f.SourcesFor(subject); err == nil {
+			t.Errorf("a lookup about %q was built", subject)
+		}
+	}
+	if f.Requests() != 1 || len(f.Records()) != 1 {
+		t.Errorf("requests %d, records %d", f.Requests(), len(f.Records()))
 	}
 }

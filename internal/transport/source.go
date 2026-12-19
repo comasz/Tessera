@@ -54,12 +54,54 @@ var ErrSourceAnswer = errors.New("the source did not give a usable answer")
 // sourceShape is the one question a kind of source is asked. It is fixed here,
 // in code, so the settings say where to ask and never what.
 type sourceShape struct {
-	// path is the absolute path of the request.
+	// path is the absolute path of the request. When subjectInPath is set it ends
+	// in a slash and the subject follows it.
 	path string
-	// query builds the query from the subject.
+	// subjectInPath puts the subject at the end of the path, as one segment
+	// escaped so that nothing in it can read as a slash, a dot segment, a query
+	// or a fragment.
+	subjectInPath bool
+	// query builds the query from the subject. Nil means the request has none.
 	query func(subject string) url.Values
 	// accept is the media type the request asks for.
 	accept string
+}
+
+// values is the query a request of this shape carries for a subject.
+func (s sourceShape) values(subject string) url.Values {
+	if s.query == nil {
+		return nil
+	}
+	return s.query(subject)
+}
+
+// build builds the one URL a request of this shape may have, at host, for the
+// subject. Every place the subject lands is escaped for that place, so however
+// odd the subject is, the scheme, the host and the start of the path stay as the
+// shape and the settings give them.
+func (s sourceShape) build(host, subject string) string {
+	u := url.URL{Scheme: "https", Host: host, Path: s.path, RawQuery: s.values(subject).Encode()}
+	if s.subjectInPath {
+		// Path holds the decoded form and RawPath the escaped one; they must agree
+		// for the escaped one to be used when the URL is written out.
+		u.Path = s.path + subject
+		u.RawPath = s.path + pathSegment(subject)
+	}
+	return u.String()
+}
+
+// pathSegment escapes a value so it is exactly one segment of a path. A slash,
+// a question mark, a percent sign and the like are escaped, and a segment made
+// only of dots, which a server or a proxy would read as a step up the path, has
+// its dots escaped too.
+func pathSegment(s string) string {
+	switch s {
+	case ".":
+		return "%2E"
+	case "..":
+		return "%2E%2E"
+	}
+	return url.PathEscape(s)
 }
 
 // sourceShapes holds a shape for every name in settings.KnownSources, and the
@@ -85,6 +127,18 @@ var sourceShapes = map[string]sourceShape{
 			return url.Values{"name": {"*." + subject}}
 		},
 		accept: "application/x-ndjson",
+	},
+	// A registration record in the form registries publish over RDAP: one JSON
+	// object for the subject, with its name servers. The subject is the last
+	// segment of the path and there is no query. The path is Tessera's own, like
+	// the others: the operator lists a server that answers it (their own store or
+	// a small gateway), no real service is named, and no credential is sent. A
+	// redirect is never followed, so a bootstrap service that answers by
+	// redirecting to the registry cannot be listed; list the server that answers.
+	settings.SourcePublicRecords: {
+		path:          "/rdap/domain/",
+		subjectInPath: true,
+		accept:        "application/rdap+json",
 	},
 }
 
@@ -122,8 +176,7 @@ type sourceBinding struct {
 }
 
 func newSourceBinding(name string, srv sourceServer, subject string) *sourceBinding {
-	u := url.URL{Scheme: "https", Host: srv.host, Path: srv.shape.path, RawQuery: srv.shape.query(subject).Encode()}
-	return &sourceBinding{name: name, host: srv.host, subject: subject, accept: srv.shape.accept, target: u.String()}
+	return &sourceBinding{name: name, host: srv.host, subject: subject, accept: srv.shape.accept, target: srv.shape.build(srv.host, subject)}
 }
 
 // admit refuses any request that is not exactly the one this binding allows. It

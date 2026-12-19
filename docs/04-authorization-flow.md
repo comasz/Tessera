@@ -124,7 +124,8 @@ A passive check sends nothing to the target. It asks somebody else, such as a ce
   "discovery": {
     "sources": {
       "certificate-transparency": "ct.example.net",
-      "passive-dns": "pdns.example.net"
+      "passive-dns": "pdns.example.net",
+      "public-records": "rdap.example.net"
     }
   }
 }
@@ -138,8 +139,9 @@ The default is no source, so nothing is asked until a server is listed. A host i
 | --- | --- | --- | --- |
 | `certificate-transparency` | `GET /?q=%25.example.com&output=json` | `application/json` | a JSON list of certificate records |
 | `passive-dns` | `GET /pdns/query?name=%2A.example.com` | `application/x-ndjson` | one JSON record per line: `rrname`, `rrtype`, `rdata`, `time_first`, `time_last` |
+| `public-records` | `GET /rdap/domain/example.com` | `application/rdap+json` | one JSON object of class `domain`, with `ldhName` and `nameservers[].ldhName` |
 
-The shapes are Tessera's own and kept plain, so the server listed for a source is one that answers them: a store the operator runs, or a small gateway in front of a service. Nothing else is sent with them, no key or token included. A service that needs a credential cannot be listed until sending one has been designed and reviewed as a change of its own. Several sources may share one host; each has its own request and the transport admits only that one, so the client for one cannot be made to ask the question of another. They share the host's rate limits. Every kind of source gets the same refusals, and the tests run each one for every source name the settings know.
+The shapes are Tessera's own and kept plain, so the server listed for a source is one that answers them: a store the operator runs, or a small gateway in front of a service. Nothing else is sent with them, no key or token included. A service that needs a credential cannot be listed until sending one has been designed and reviewed as a change of its own. The registration record is the one question that has no query: the domain is the last segment of the path. It is written as one escaped segment, so a domain cannot read as a slash, a step up the path, a query or a fragment, whatever it says; a domain is a plain ASCII name before it gets that far, and the enforcer sends that one URL and nothing else, so a client bound to one domain cannot be made to ask for the record of another. Because a redirect is never followed, a service that answers by redirecting to the registry (a bootstrap service) cannot be listed; list the server that answers. A registration record can hold the names and contact details of people, so the collector reads only the names of the domain and its name servers and keeps nothing else (see the scanner spec). Several sources may share one host; each has its own request and the transport admits only that one, so the client for one cannot be made to ask the question of another. They share the host's rate limits. Every kind of source gets the same refusals, and the tests run each one for every source name the settings know.
 
 **The warrant is asked about the domain, first.** The lookup takes its rate-limit slot, then the engine decides it, as a passive lookup about the domain, before the source's name is looked up. The tier is passive whatever the warrant permits, so a lookup can never run at a higher one. The decision is refused, and recorded, if the warrant does not cover the domain, is not active, or is revoked. It is refused too if the warrant covers the source's own host name, because asking it would then be contacting the target. The domain's own hosts are never looked up or contacted.
 
@@ -147,4 +149,4 @@ The shapes are Tessera's own and kept plain, so the server listed for a source i
 
 **What is sent and what is kept.** One GET over HTTPS with an `Accept` header and the User-Agent from the settings, and nothing else. A redirect is never followed, whether it points at the same host or another, and only a 200 answer is returned. No cookie is kept, no connection is reused, and the answer is cut at `http.max_body_bytes`. Whatever the source says is untrusted input for the parser.
 
-**In the audit log.** One record for each lookup, about the domain, at the passive tier, with the source's name and host in the detail (the query is left out, as for any request). If the source's address is then refused there is a second, `dns-recheck` record about the source's host. A subject that is not well formed, a source that is not listed and a lookup whose context had already ended fail before a decision, so nothing is recorded and nothing was sent. The source's host is rate limited per host and per address like any other host.
+**In the audit log.** One record for each lookup, about the domain, at the passive tier, with the source's name and host in the detail (the query is left out, as for any request; a question with no query, such as the registration record, shows its URL, which holds the domain). If the source's address is then refused there is a second, `dns-recheck` record about the source's host. A subject that is not well formed, a source that is not listed and a lookup whose context had already ended fail before a decision, so nothing is recorded and nothing was sent. The source's host is rate limited per host and per address like any other host.
