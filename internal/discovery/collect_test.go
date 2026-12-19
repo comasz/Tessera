@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -201,6 +202,7 @@ func TestEachCollectorAsksItsOwnSourceAndOnlyAcceptsItsAnswer(t *testing.T) {
 	}{
 		"certificate transparency": {CollectCT, settings.SourceCertificateTransparency, settings.SourcePassiveDNS, `[{"name_value":"www.example.com"}]`},
 		"passive dns":              {CollectPassiveDNS, settings.SourcePassiveDNS, settings.SourceCertificateTransparency, `{"rrname":"www.example.com.","rrtype":"A","rdata":"192.0.2.10"}`},
+		"public records":           {CollectPublicRecords, settings.SourcePublicRecords, settings.SourcePassiveDNS, rdapApexOnly},
 	}
 	for name, c := range collectors {
 		t.Run(name, func(t *testing.T) {
@@ -238,6 +240,17 @@ func TestEachCollectorRefusesTheOtherKindOfAnswer(t *testing.T) {
 		"passive dns given plain text":             {CollectPassiveDNS, pdnsAnswer("rate limited\ntry later\n", false)},
 		"passive dns given no answer":              {CollectPassiveDNS, nil},
 		"certificates given passive dns records":   {CollectCT, ctAnswer(pdns, false)},
+		"passive dns given a registration record":  {CollectPassiveDNS, pdnsAnswer(rdapSmall, false)},
+		"certificates given a registration record": {CollectCT, ctAnswer(rdapSmall, false)},
+		"a record given a list of certificates":    {CollectPublicRecords, rdapAnswer(ct, false)},
+		"a record given passive dns records":       {CollectPublicRecords, rdapAnswer(pdns, false)},
+		"a record given a page of markup":          {CollectPublicRecords, rdapAnswer(`<html>Too many requests</html>`, false)},
+		"a record given a JSON error":              {CollectPublicRecords, rdapAnswer(`{"errorCode":429,"title":"Rate limited"}`, false)},
+		"a record given a nameserver object":       {CollectPublicRecords, rdapAnswer(`{"objectClassName":"nameserver","ldhName":"ns1.example.com"}`, false)},
+		"a record given an empty body":             {CollectPublicRecords, rdapAnswer(``, false)},
+		"a record given no answer":                 {CollectPublicRecords, nil},
+		"a record about another domain":            {CollectPublicRecords, rdapAnswer(`{"objectClassName":"domain","ldhName":"example.net"}`, false)},
+		"a record about a name below the domain":   {CollectPublicRecords, rdapAnswer(`{"objectClassName":"domain","ldhName":"www.example.com"}`, false)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			res, err := c.got(t.Context(), &fakeAsker{subject: "example.com", answer: c.answer}, testLimits)
@@ -303,6 +316,131 @@ func TestThePassiveDNSSubjectComesFromTheAskerAndLimitsAreChecked(t *testing.T) 
 		t.Errorf("result = %+v, err = %v", res, err)
 	}
 	if _, err := CollectPassiveDNS(t.Context(), a, Limits{}); err == nil {
+		t.Error("zero limits were accepted")
+	}
+}
+
+// Small registration records: one that says only which domain it is about, and
+// one that also lists a name server.
+const rdapApexOnly = `{"objectClassName":"domain","ldhName":"example.com"}`
+
+const rdapSmall = `{"objectClassName":"domain","ldhName":"example.com","nameservers":[{"objectClassName":"nameserver","ldhName":"ns1.example.com"}]}`
+
+func rdapAnswer(body string, truncated bool) *transport.SourceAnswer {
+	return &transport.SourceAnswer{Source: settings.SourcePublicRecords, Body: []byte(body), Truncated: truncated}
+}
+
+func TestThePublicRecordsCandidateSourceIsTheSettingsName(t *testing.T) {
+	if string(SourcePublicRecords) != settings.SourcePublicRecords {
+		t.Errorf("SourcePublicRecords = %q, settings name = %q", SourcePublicRecords, settings.SourcePublicRecords)
+	}
+}
+
+func TestEveryCandidateSourceIsAKnownSourceAndNotTheOtherWayRound(t *testing.T) {
+	// A source that can be listed in the settings has a kind of candidate, so a
+	// name added to one cannot be forgotten in the other.
+	have := []string{string(SourceCT), string(SourcePassiveDNS), string(SourcePublicRecords)}
+	known := settings.KnownSources()
+	if len(have) != len(known) {
+		t.Fatalf("candidates come from %v and the settings know %v", have, known)
+	}
+	for _, name := range known {
+		found := false
+		for _, h := range have {
+			found = found || h == name
+		}
+		if !found {
+			t.Errorf("the settings know %q and no candidate comes from it", name)
+		}
+	}
+}
+
+func TestCollectPublicRecordsAsksThePublicRecordsSourceAndParsesTheRecord(t *testing.T) {
+	a := &fakeAsker{subject: "example.com", answer: rdapAnswer(`{
+		"objectClassName":"domain","ldhName":"Example.COM",
+		"entities":[{"objectClassName":"entity","roles":["registrant"],"vcardArray":["vcard",[["fn",{},"text","Example Registrant"],["email",{},"text","registrant@example.com"]]]}],
+		"nameservers":[
+			{"objectClassName":"nameserver","ldhName":"ns1.example.com","ipAddresses":{"v4":["192.0.2.53"]}},
+			{"objectClassName":"nameserver","ldhName":"ns.example.org"}]}`, false)}
+	res, err := CollectPublicRecords(t.Context(), a, testLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.asked) != 1 || a.asked[0] != settings.SourcePublicRecords {
+		t.Fatalf("asked %v", a.asked)
+	}
+	var names []string
+	for _, c := range res.Candidates {
+		names = append(names, c.Name)
+		if c.Status != StatusUnverified || c.Source != SourcePublicRecords {
+			t.Errorf("candidate %+v", c)
+		}
+	}
+	// The domain itself and the name server under it. The name server of somebody
+	// else is outside, and nothing of the registrant or the address is kept.
+	if got := strings.Join(names, ","); got != "example.com,ns1.example.com" {
+		t.Errorf("names = %s", got)
+	}
+	if res.Skipped.Outside != 1 || res.Truncated {
+		t.Errorf("result = %+v", res)
+	}
+	kept := strings.ToLower(fmt.Sprintf("%+v", res))
+	for _, secret := range []string{"192.0.2.53", "example registrant", "registrant@example.com", "vcard"} {
+		if strings.Contains(kept, secret) {
+			t.Errorf("%q was kept in %s", secret, kept)
+		}
+	}
+}
+
+func TestARecordAboutAnotherDomainThanTheAskersIsAnError(t *testing.T) {
+	// The subject comes from the asker. A record that is about something else is
+	// never filed under it, whatever its name servers are.
+	a := &fakeAsker{subject: "example.com", answer: rdapAnswer(`{"objectClassName":"domain","ldhName":"example.net",
+		"nameservers":[{"ldhName":"ns1.example.com"}]}`, false)}
+	res, err := CollectPublicRecords(t.Context(), a, testLimits)
+	if err == nil || len(res.Candidates) != 0 {
+		t.Fatalf("result = %+v, err = %v", res, err)
+	}
+	// What the record said is not echoed back: the message is about the mismatch.
+	if strings.Contains(err.Error(), "example.net") {
+		t.Errorf("the error repeats what the record said: %v", err)
+	}
+}
+
+func TestACutRegistrationRecordMarksTheResultTruncated(t *testing.T) {
+	head := `{"objectClassName":"domain","ldhName":"example.com","nameservers":[{"ldhName":"ns1.example.com"},`
+	// Cut after the domain said who it is: what was read is kept.
+	res, err := CollectPublicRecords(t.Context(), &fakeAsker{subject: "example.com", answer: rdapAnswer(head+`{"ldhName":"ns2.exa`, true)}, testLimits)
+	if err != nil || !res.Truncated || len(res.Candidates) != 2 {
+		t.Errorf("cut late: result = %+v, err = %v", res, err)
+	}
+	// Cut before it did: nothing in it can be filed, and that is not an error.
+	res, err = CollectPublicRecords(t.Context(), &fakeAsker{subject: "example.com", answer: rdapAnswer(`{"handle":"X","remarks":[{"description":["a long`, true)}, testLimits)
+	if err != nil || !res.Truncated || len(res.Candidates) != 0 {
+		t.Errorf("cut early: result = %+v, err = %v", res, err)
+	}
+	// A whole record the transport still flagged keeps the flag.
+	res, err = CollectPublicRecords(t.Context(), &fakeAsker{subject: "example.com", answer: rdapAnswer(rdapSmall, true)}, testLimits)
+	if err != nil || !res.Truncated || len(res.Candidates) != 2 {
+		t.Errorf("flagged: result = %+v, err = %v", res, err)
+	}
+	// Without the flag a whole record is not marked.
+	if res, err = CollectPublicRecords(t.Context(), &fakeAsker{subject: "example.com", answer: rdapAnswer(rdapSmall, false)}, testLimits); err != nil || res.Truncated {
+		t.Errorf("whole: result = %+v, err = %v", res, err)
+	}
+}
+
+func TestAPublicRecordsRefusalIsPassedOnAndNothingIsParsed(t *testing.T) {
+	refused := errors.Join(transport.ErrRefused, errors.New("the warrant has ended"))
+	a := &fakeAsker{subject: "example.com", err: refused, answer: rdapAnswer(rdapSmall, false)}
+	res, err := CollectPublicRecords(t.Context(), a, testLimits)
+	if !errors.Is(err, transport.ErrRefused) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(res.Candidates) != 0 {
+		t.Errorf("candidates from a refused lookup: %+v", res)
+	}
+	if _, err := CollectPublicRecords(t.Context(), &fakeAsker{subject: "example.com", answer: rdapAnswer(rdapSmall, false)}, Limits{}); err == nil {
 		t.Error("zero limits were accepted")
 	}
 }

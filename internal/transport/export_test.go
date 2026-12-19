@@ -83,6 +83,13 @@ func (f *SourceFixture) Asked() []string {
 // Sources returns the layer's sources for one subject under warrant w-1.
 func (f *SourceFixture) Sources(subject string) *Sources { return f.se.sourcesFor(subject) }
 
+// SourcesFor is Sources without the test failing: it returns the error the layer
+// gave, so a test can show that a subject was turned away before anything was
+// built.
+func (f *SourceFixture) SourcesFor(subject string) (*Sources, error) {
+	return f.se.layer.Sources(PassiveCheck{WarrantID: "w-1", RunID: "run-1", Subject: subject})
+}
+
 // Requests is how many requests the stand-in server has received.
 func (f *SourceFixture) Requests() int { return len(f.seen.all()) }
 
