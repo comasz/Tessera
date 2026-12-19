@@ -30,6 +30,7 @@ type question struct {
 var questions = map[string]question{
 	settings.SourceCertificateTransparency: {"/", "output=json&q=%25.example.com", "application/json", 2},
 	settings.SourcePassiveDNS:              {"/pdns/query", "name=%2A.example.com", "application/x-ndjson", 1},
+	settings.SourcePublicRecords:           {"/rdap/domain/example.com", "", "application/rdap+json", 0},
 }
 
 // onlySource lists one source, on the usual host.
@@ -37,11 +38,20 @@ func onlySource(name string) envOption {
 	return withSettings(func(s *settings.Settings) { s.Discovery.Sources = map[string]string{name: srcHost} })
 }
 
+// allOnOneHost lists every source the settings know on the usual host.
+func allOnOneHost() map[string]string {
+	listed := map[string]string{}
+	for _, name := range settings.KnownSources() {
+		listed[name] = srcHost
+	}
+	return listed
+}
+
 // eachSource runs fn once for every source name the settings know.
 func eachSource(t *testing.T, fn func(t *testing.T, name string)) {
 	t.Helper()
 	known := settings.KnownSources()
-	if len(known) < 2 {
+	if len(known) < 3 {
 		t.Fatalf("the settings know only %v", known)
 	}
 	for _, name := range known {
@@ -109,10 +119,14 @@ func TestEverySourceIsAskedItsOneFixedQuestion(t *testing.T) {
 		if r.Outcome != authz.OutcomeAllowed || r.Action != "passive-lookup" || r.Target != "example.com" || r.Tier != "passive" {
 			t.Errorf("record = %+v", r)
 		}
-		for _, wantText := range []string{"source " + name, srcHost, "<query omitted>"} {
-			if !strings.Contains(r.Detail, wantText) {
-				t.Errorf("the record's detail %q lacks %q", r.Detail, wantText)
-			}
+		// The record names the source and the request. A query is left out and says
+		// so; a request with no query does not claim one.
+		wantDetail := "source " + name + ": GET https://" + srcHost + want.path
+		if want.query != "" {
+			wantDetail += "?<query omitted>"
+		}
+		if r.Detail != wantDetail {
+			t.Errorf("the record's detail is %q, want %q", r.Detail, wantDetail)
 		}
 		if strings.Contains(r.Detail, "name=") || strings.Contains(r.Detail, "output=") || strings.Contains(r.Detail, "*") {
 			t.Errorf("the record carries the query: %q", r.Detail)
@@ -137,14 +151,9 @@ func TestASourceClientAsksOnlyItsOwnQuestionWhenSeveralShareAHost(t *testing.T) 
 	// One server may well answer several kinds of question. Each kind still has a
 	// client that is bound to its own URL: the one for certificates cannot be made
 	// to ask the passive DNS question, or the other way round.
-	se := newSourceEnv(t, authz.TierPassive, []string{"example.com"}, withSettings(func(s *settings.Settings) {
-		s.Discovery.Sources = map[string]string{
-			settings.SourceCertificateTransparency: srcHost,
-			settings.SourcePassiveDNS:              srcHost,
-		}
-	}))
+	se := newSourceEnv(t, authz.TierPassive, []string{"example.com"}, withSettings(func(s *settings.Settings) { s.Discovery.Sources = allOnOneHost() }))
 	s := se.sources()
-	if got := strings.Join(s.Names(), ","); got != "certificate-transparency,passive-dns" {
+	if got := strings.Join(s.Names(), ","); got != "certificate-transparency,passive-dns,public-records" {
 		t.Fatalf("names = %s", got)
 	}
 
@@ -174,13 +183,10 @@ func TestASourceClientAsksOnlyItsOwnQuestionWhenSeveralShareAHost(t *testing.T) 
 }
 
 func TestSourcesOnOneHostShareTheHostsRateLimit(t *testing.T) {
-	// Two kinds of source on one host are one host to the limiter: asking both
-	// does not give the host a second budget.
+	// Every kind of source on one host is one host to the limiter: asking them
+	// all does not give the host a budget for each.
 	se := newSourceEnv(t, authz.TierPassive, []string{"example.com"}, withSettings(func(s *settings.Settings) {
-		s.Discovery.Sources = map[string]string{
-			settings.SourceCertificateTransparency: srcHost,
-			settings.SourcePassiveDNS:              srcHost,
-		}
+		s.Discovery.Sources = allOnOneHost()
 		s.RateLimit = addrRates(1000, 1, 1000, 1)
 	}))
 	se.route(se.serveTLS(new(seenLog).handler(200, "{}")))
@@ -190,9 +196,15 @@ func TestSourcesOnOneHostShareTheHostsRateLimit(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
-	// The second kind had to wait a second for the host's slot.
-	if got := longSleeps(se.clock); len(got) != 1 || !nearSecond(got[0]) {
-		t.Fatalf("waits of a tenth of a second or more: %v, want one of about a second", got)
+	// Every kind after the first had to wait a second for the host's slot.
+	got := longSleeps(se.clock)
+	if len(got) != len(s.Names())-1 {
+		t.Fatalf("waits of a tenth of a second or more: %v, want %d of about a second", got, len(s.Names())-1)
+	}
+	for _, d := range got {
+		if !nearSecond(d) {
+			t.Fatalf("waits of a tenth of a second or more: %v, want about a second each", got)
+		}
 	}
 }
 
@@ -348,4 +360,63 @@ func TestASourceTheLayerCannotAskStopsTheLayerBeingBuilt(t *testing.T) {
 	if _, err := newSourceServers(map[string]string{"Passive-DNS": srcHost}); err == nil {
 		t.Error("a source name in another case was accepted")
 	}
+}
+
+func TestEverySourceClientCannotBeMadeToAskAboutAnotherSubject(t *testing.T) {
+	// A client is bound to the subject the warrant decided. Another domain, in
+	// the very form its own question takes, is refused before it takes a slot,
+	// is decided or is recorded: the engine never judged that domain.
+	eachSource(t, func(t *testing.T, name string) {
+		se := newSourceEnv(t, authz.TierPassive, []string{"example.com", "example.net"}, onlySource(name))
+		s := se.sources()
+		enf := s.clients[name].http.Transport.(*enforcer)
+		rt := &recordingRT{}
+		enf.inner = rt
+
+		own := s.clients[name].source.target
+		for _, other := range []string{"example.net", "www.example.com", "com", "example.com.example.net"} {
+			target := sourceShapes[name].build(srcHost, other)
+			if target == own {
+				t.Fatalf("%s builds the same URL for %s", name, other)
+			}
+			_, err := send(enf, rawRequest(t, "GET", target))
+			if !errors.Is(err, ErrInvalidRequest) || errors.Is(err, ErrRefused) {
+				t.Errorf("a question about %s was not turned away: %v", other, err)
+			}
+		}
+		// Its own question still goes through, once.
+		if _, err := send(enf, rawRequest(t, "GET", own)); err != nil {
+			t.Fatalf("its own question: %v", err)
+		}
+		if n := len(rt.sent()); n != 1 {
+			t.Errorf("%d requests were handed to the transport, want 1", n)
+		}
+		if recs := se.records(); len(recs) != 1 || recs[0].Entry.Target != "example.com" {
+			t.Errorf("records = %+v", recs)
+		}
+		if len(se.dials()) != 0 || len(se.resolver.Calls()) != 0 {
+			t.Errorf("dials %v, lookups %v", se.dials(), se.resolver.Calls())
+		}
+	})
+}
+
+func TestEverySourceAsksAboutTheSubjectWrittenInItsPlainForm(t *testing.T) {
+	// Upper case and a trailing dot are tidied before anything is built, so the
+	// question, the warrant check and the audit record all use one spelling.
+	eachSource(t, func(t *testing.T, name string) {
+		se := newSourceEnv(t, authz.TierPassive, []string{"example.com"}, onlySource(name))
+		var seen seenLog
+		se.route(se.serveTLS(seen.handler(200, "{}")))
+		if _, err := se.sourcesFor("Example.COM.").Fetch(t.Context(), name); err != nil {
+			t.Fatal(err)
+		}
+		want := questions[name]
+		got := seen.all()
+		if len(got) != 1 || got[0].path != want.path || got[0].query != want.query {
+			t.Errorf("the source was sent %+v, want %s?%s", got, want.path, want.query)
+		}
+		if recs := se.records(); len(recs) != 1 || recs[0].Entry.Target != "example.com" {
+			t.Errorf("records = %+v", recs)
+		}
+	})
 }

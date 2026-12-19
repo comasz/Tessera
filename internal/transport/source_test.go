@@ -772,7 +772,10 @@ func TestEverySourceTheSettingsKnowHasAShapeAndNotTheOtherWayRound(t *testing.T)
 		t.Fatalf("the settings know %v and the transport can ask %v", known, shapes)
 	}
 	for name, sh := range sourceShapes {
-		if !strings.HasPrefix(sh.path, "/") || sh.accept == "" || sh.query == nil {
+		// A shape says what it asks and where the subject goes: in the query, or as
+		// the last segment of a path that ends in a slash.
+		if !strings.HasPrefix(sh.path, "/") || sh.accept == "" || (sh.query == nil && !sh.subjectInPath) ||
+			(sh.subjectInPath && !strings.HasSuffix(sh.path, "/")) || (!sh.subjectInPath && strings.HasSuffix(sh.path, "/") && sh.path != "/") {
 			t.Errorf("%s has an incomplete shape: %+v", name, sh)
 		}
 	}

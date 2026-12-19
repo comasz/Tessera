@@ -283,37 +283,43 @@ func TestASourceIsListedByNameAndHost(t *testing.T) {
 func TestEveryKnownSourceCanBeListedAndTheNamesAreExactlyThese(t *testing.T) {
 	// The names are part of the file format, so a rename is a break for every
 	// operator who has listed one.
-	if got := strings.Join(KnownSources(), ","); got != "certificate-transparency,passive-dns" {
+	if got := strings.Join(KnownSources(), ","); got != "certificate-transparency,passive-dns,public-records" {
 		t.Fatalf("known sources = %s", got)
 	}
-	if SourcePassiveDNS != "passive-dns" || SourceCertificateTransparency != "certificate-transparency" {
-		t.Fatalf("the names are %q and %q", SourceCertificateTransparency, SourcePassiveDNS)
+	if SourcePassiveDNS != "passive-dns" || SourceCertificateTransparency != "certificate-transparency" || SourcePublicRecords != "public-records" {
+		t.Fatalf("the names are %q, %q and %q", SourceCertificateTransparency, SourcePassiveDNS, SourcePublicRecords)
 	}
-	both := `{"discovery":{"sources":{"certificate-transparency":"ct.example.net","passive-dns":"pdns.example.net"}}}`
-	s, err := Parse(strings.NewReader(both))
+	all := `{"discovery":{"sources":{"certificate-transparency":"ct.example.net","passive-dns":"pdns.example.net","public-records":"rdap.example.net"}}}`
+	s, err := Parse(strings.NewReader(all))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Discovery.Sources[SourcePassiveDNS] != "pdns.example.net" || len(s.Discovery.Sources) != 2 {
+	if s.Discovery.Sources[SourcePassiveDNS] != "pdns.example.net" || s.Discovery.Sources[SourcePublicRecords] != "rdap.example.net" ||
+		len(s.Discovery.Sources) != 3 {
 		t.Fatalf("sources = %v", s.Discovery.Sources)
 	}
-	// The same host rules apply to every name: the passive DNS source cannot be
-	// pointed at an address, a URL or a name in another case either.
-	for host, want := range map[string]string{
-		"https://pdns.example.net": "scheme",
-		"192.0.2.10":               "not by IP address",
-		"PDNS.example.net":         "lower case",
-		"pdns.example.net.":        "trailing dot",
-		"":                         "name the host",
-	} {
-		doc := `{"discovery":{"sources":{"passive-dns":"` + host + `"}}}`
-		_, err := Parse(strings.NewReader(doc))
-		if err == nil || !strings.Contains(err.Error(), "discovery.sources.passive-dns") || !strings.Contains(err.Error(), want) {
-			t.Errorf("%q: error = %v, want it to name the setting and mention %q", host, err, want)
+	// The same host rules apply to every name: no source can be pointed at an
+	// address, a URL or a name in another case.
+	for _, name := range KnownSources() {
+		for host, want := range map[string]string{
+			"https://pdns.example.net": "scheme",
+			"192.0.2.10":               "not by IP address",
+			"PDNS.example.net":         "lower case",
+			"pdns.example.net.":        "trailing dot",
+			"pdns.example.net/rdap":    "path",
+			"pdns.example.net:8443":    "port",
+			"":                         "name the host",
+		} {
+			doc := `{"discovery":{"sources":{"` + name + `":"` + host + `"}}}`
+			_, err := Parse(strings.NewReader(doc))
+			if err == nil || !strings.Contains(err.Error(), "discovery.sources."+name) || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s at %q: error = %v, want it to name the setting and mention %q", name, host, err, want)
+			}
 		}
 	}
 	// Names are matched exactly.
-	for _, name := range []string{"Passive-DNS", "passive_dns", "passive" + "dns", "passive-dns "} {
+	for _, name := range []string{"Passive-DNS", "passive_dns", "passive" + "dns", "passive-dns ", "Public-Records", "public_records",
+		"public" + "records", "public-records ", "rdap", "registration-record"} {
 		doc := `{"discovery":{"sources":{"` + name + `":"pdns.example.net"}}}`
 		if _, err := Parse(strings.NewReader(doc)); err == nil {
 			t.Errorf("the source name %q was accepted", name)

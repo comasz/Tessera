@@ -172,11 +172,15 @@ const SourceCertificateTransparency = "certificate-transparency"
 // line.
 const SourcePassiveDNS = "passive-dns"
 
+// SourcePublicRecords names a public registration record: given a domain, the
+// record a registry publishes for it, in the shape of an RDAP domain object.
+const SourcePublicRecords = "public-records"
+
 // KnownSources lists the source names discovery.sources accepts. A name is a
 // kind of question the transport knows how to put to a server, so a name it
 // does not know cannot be configured.
 func KnownSources() []string {
-	return []string{SourceCertificateTransparency, SourcePassiveDNS}
+	return []string{SourceCertificateTransparency, SourcePassiveDNS, SourcePublicRecords}
 }
 
 // CheckSettings are check defaults and thresholds.

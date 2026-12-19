@@ -128,6 +128,18 @@ var sourceShapes = map[string]sourceShape{
 		},
 		accept: "application/x-ndjson",
 	},
+	// A registration record in the form registries publish over RDAP: one JSON
+	// object for the subject, with its name servers. The subject is the last
+	// segment of the path and there is no query. The path is Tessera's own, like
+	// the others: the operator lists a server that answers it (their own store or
+	// a small gateway), no real service is named, and no credential is sent. A
+	// redirect is never followed, so a bootstrap service that answers by
+	// redirecting to the registry cannot be listed; list the server that answers.
+	settings.SourcePublicRecords: {
+		path:          "/rdap/domain/",
+		subjectInPath: true,
+		accept:        "application/rdap+json",
+	},
 }
 
 // sourceServer is one allow-listed source: where it is and what it is asked.
