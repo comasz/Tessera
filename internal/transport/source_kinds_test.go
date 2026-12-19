@@ -3,7 +3,6 @@ package transport
 import (
 	"errors"
 	"net/http"
-	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -125,35 +124,10 @@ func TestEverySourceTakesTheSubjectAsAPlainValueAndNothingElse(t *testing.T) {
 	// Subjects are validated before a lookup is built, so these never get this
 	// far; every shape is built to be safe anyway, so that a later loosening of
 	// the validation cannot turn a subject into a path, a host or a parameter.
-	hostile := []string{
-		"example.com", "example.com&output=xml", "example.com&name=x", "example.com#frag", "example.com/../x",
-		"a@b.example.com", "example.com\r\nX: y", "example.com%0d%0a", "[::1]", "example.com?x=1", " example.com",
-		"example.com;x=1", "//other.example.net", "example.com\\@other.example.net", "ex ample.com", "é.example.com",
-		"", "*.example.com", "example.com/pdns/query", "%2e%2e/x", "example.com\x00",
-	}
 	eachSource(t, func(t *testing.T, name string) {
-		want := questions[name]
-		srv := sourceServer{host: srcHost, shape: sourceShapes[name]}
-		for _, subject := range hostile {
-			b := newSourceBinding(name, srv, subject)
-			u, err := url.Parse(b.target)
-			if err != nil {
-				t.Fatalf("%q: %v", subject, err)
-			}
-			if u.Scheme != "https" || u.Host != srcHost || u.Path != want.path || u.User != nil || u.Fragment != "" || u.Opaque != "" || u.ForceQuery {
-				t.Errorf("%q: the URL is %s", subject, b.target)
-			}
-			q := u.Query()
-			if len(q) != want.keys {
-				t.Errorf("%q: the query is %v, want %d parameters", subject, q, want.keys)
-			}
-			// Every value the subject lands in comes back out whole, so no character
-			// of it was read as part of the query's own syntax.
-			own := sourceShapes[name].query(subject)
-			for k, v := range own {
-				if got := q[k]; len(got) != 1 || got[0] != v[0] {
-					t.Errorf("%q: parameter %s is %q, want %q", subject, k, got, v)
-				}
+		for _, subject := range hostileSubjects {
+			if why := builtProblem(sourceShapes[name], subject); why != "" {
+				t.Errorf("%q: %s", subject, why)
 			}
 		}
 	})

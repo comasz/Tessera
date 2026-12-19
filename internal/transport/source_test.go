@@ -836,22 +836,16 @@ func FuzzNormalizeSubject(f *testing.F) {
 			t.Fatalf("%q was accepted as the address %q", s, got)
 		}
 		// Every kind of source builds a URL the subject cannot steer: same scheme,
-		// host and path whatever it is, and every parameter reads back whole.
+		// host and start of the path whatever it is, every parameter reads back
+		// whole, and the URL reads back as it was written (which the enforcer's
+		// check of the one URL it may send relies on).
 		for name, shape := range sourceShapes {
-			b := newSourceBinding(name, sourceServer{host: srcHost, shape: shape}, got)
-			u, err := url.Parse(b.target)
-			if err != nil || u.Scheme != "https" || u.Host != srcHost || u.Path != shape.path || u.User != nil ||
-				u.Fragment != "" || u.Opaque != "" {
-				t.Fatalf("%s: %q builds %q", name, got, b.target)
+			if why := builtProblem(shape, got); why != "" {
+				t.Fatalf("%s: %q: %s", name, got, why)
 			}
-			own := shape.query(got)
-			if len(u.Query()) != len(own) {
-				t.Fatalf("%s: %q builds %q", name, got, b.target)
-			}
-			for k, v := range own {
-				if back := u.Query()[k]; len(back) != 1 || back[0] != v[0] {
-					t.Fatalf("%s: %q builds %q, parameter %s reads back as %q", name, got, b.target, k, back)
-				}
+			target := shape.build(srcHost, got)
+			if u, err := url.Parse(target); err != nil || u.String() != target {
+				t.Fatalf("%s: %q builds %q, which does not read back as written", name, got, target)
 			}
 		}
 		if q := newSourceBinding(srcName, sourceServer{host: srcHost, shape: sourceShapes[srcName]}, got); !strings.Contains(q.target, "q=%25.") {
