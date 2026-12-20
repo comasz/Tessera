@@ -36,8 +36,18 @@ type Candidate struct {
 	// Name is the host name in lower case, ASCII or punycode, without a
 	// trailing dot.
 	Name string
-	// Source is where the name was published.
+	// Source is where the name was published. A parser sets it. Merge clears
+	// it and fills Sources instead, because a merged name may have been
+	// published by several sources.
 	Source Source
+	// Sources lists every source that named the host, sorted and without
+	// repeats. It is empty on a parser's own result and set by Merge.
+	Sources []Source
+	// InScope is set by Merge when the warrant scope it was given permits the
+	// name. It only tells the operator what could ever be checked: a
+	// candidate is never added to a scope, and nothing is contacted because
+	// of this mark.
+	InScope bool
 	// Status is always StatusUnverified for a passive source.
 	Status Status
 	// Certificates is how many certificates in the answer name this host.
