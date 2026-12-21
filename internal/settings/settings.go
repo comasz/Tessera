@@ -85,6 +85,12 @@ type NetworkSettings struct {
 	// listed. A prefix must lie in 2000::/3 or 64:ff9b:1::/48, may not overlap
 	// another listed prefix, and at most 16 may be listed.
 	NAT64Prefixes []string `json:"nat64_prefixes"`
+	// MaxResolvedAddresses caps how many addresses the report of one name lookup
+	// holds (default 16, between 1 and 256). The whole answer is checked against
+	// the warrant whatever its length; only the report is cut, in address order,
+	// and marked as cut. A name in scope can be made to answer with a great many
+	// addresses, and what the operator reads should not grow with it.
+	MaxResolvedAddresses int `json:"max_resolved_addresses"`
 }
 
 // RateLimitSettings are request-rate ceilings.
@@ -105,7 +111,8 @@ type RateLimitSettings struct {
 
 // TimeoutSettings bound outbound operations.
 type TimeoutSettings struct {
-	// Dial is the connection timeout (default 5s).
+	// Dial is the connection timeout (default 5s). It bounds a name lookup too,
+	// whether the lookup comes before a connection or is asked for on its own.
 	Dial Duration `json:"dial"`
 	// TLSHandshake is the TLS handshake timeout (default 5s).
 	TLSHandshake Duration `json:"tls_handshake"`
@@ -203,7 +210,8 @@ type CheckSettings struct {
 func Default() Settings {
 	lim := authz.DefaultLimits()
 	return Settings{
-		Scope: ScopeSettings{MinIPv4Prefix: lim.MinIPv4Prefix, MinIPv6Prefix: lim.MinIPv6Prefix},
+		Scope:   ScopeSettings{MinIPv4Prefix: lim.MinIPv4Prefix, MinIPv6Prefix: lim.MinIPv6Prefix},
+		Network: NetworkSettings{MaxResolvedAddresses: 16},
 		RateLimit: RateLimitSettings{
 			GlobalPerSecond:     20,
 			PerHostPerSecond:    2,
@@ -283,6 +291,9 @@ func (s Settings) Validate() error {
 	if _, err := authz.ParseNAT64Prefixes(s.Network.NAT64Prefixes); err != nil {
 		return fmt.Errorf("network.nat64_prefixes: %w", err)
 	}
+	if n := s.Network.MaxResolvedAddresses; n < minResolvedAddresses || n > maxResolvedAddresses {
+		return fmt.Errorf("network.max_resolved_addresses must be between %d and %d", minResolvedAddresses, maxResolvedAddresses)
+	}
 	rl := s.RateLimit
 	switch {
 	case math.IsNaN(rl.GlobalPerSecond) || math.IsInf(rl.GlobalPerSecond, 0) ||
@@ -334,6 +345,12 @@ func (s Settings) Validate() error {
 	}
 	return checkPorts("checks.exposed_ports", s.Checks.ExposedPorts)
 }
+
+// Bounds for how many addresses one name lookup reports.
+const (
+	minResolvedAddresses = 1
+	maxResolvedAddresses = 256
+)
 
 // Bounds for the HTTP settings. They keep a typo from turning a limit into "no
 // limit" or into something that cannot work.

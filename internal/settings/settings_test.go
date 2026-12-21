@@ -447,3 +447,64 @@ func TestValidateRefusesBadNAT64PrefixesSetInCode(t *testing.T) {
 		t.Fatal("the bad list was returned")
 	}
 }
+
+func TestNetworkLookupDefaultAndPartialOverride(t *testing.T) {
+	d := Default().Network
+	if d.MaxResolvedAddresses != 16 {
+		t.Fatalf("documented default changed: %+v", d)
+	}
+	// Setting the limit leaves the NAT64 list alone, and the other way round.
+	s, err := Parse(strings.NewReader(`{"network":{"max_resolved_addresses":4}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Network.MaxResolvedAddresses != 4 || len(s.Network.NAT64Prefixes) != 0 {
+		t.Fatalf("override: %+v", s.Network)
+	}
+	s, err = Parse(strings.NewReader(`{"network":{"nat64_prefixes":["2001:db8:64::/96"]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Network.MaxResolvedAddresses != 16 {
+		t.Fatalf("listing a prefix reset the lookup limit: %+v", s.Network)
+	}
+}
+
+func TestTheNumberOfAddressesOneLookupReturnsIsBounded(t *testing.T) {
+	for _, in := range []string{
+		`{"network":{"max_resolved_addresses":1}}`,
+		`{"network":{"max_resolved_addresses":256}}`,
+	} {
+		if _, err := Parse(strings.NewReader(in)); err != nil {
+			t.Errorf("%s: %v", in, err)
+		}
+	}
+	// Out of range: refused, and the message names the setting.
+	for _, in := range []string{
+		`{"network":{"max_resolved_addresses":0}}`,
+		`{"network":{"max_resolved_addresses":-1}}`,
+		`{"network":{"max_resolved_addresses":257}}`,
+		`{"network":{"max_resolved_addresses":1000000}}`,
+	} {
+		_, err := Parse(strings.NewReader(in))
+		if err == nil || !strings.Contains(err.Error(), "network.max_resolved_addresses") {
+			t.Errorf("%s: got %v, want a refusal that names the setting", in, err)
+		}
+	}
+	// Not a whole number, or not the setting at all: refused as a file.
+	for _, in := range []string{
+		`{"network":{"max_resolved_addresses":"8"}}`,
+		`{"network":{"max_resolved_addresses":1.5}}`,
+		`{"network":{"max_resolved_addresses":null,"max_resolved_address":8}}`,
+	} {
+		if _, err := Parse(strings.NewReader(in)); err == nil {
+			t.Errorf("%s was accepted", in)
+		}
+	}
+	// A Settings built in code cannot skip the check either.
+	s := Default()
+	s.Network.MaxResolvedAddresses = 0
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "network.max_resolved_addresses") {
+		t.Fatalf("got %v", err)
+	}
+}
