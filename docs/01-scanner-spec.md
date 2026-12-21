@@ -53,7 +53,7 @@ The public records collector asks the `public-records` source through the same c
 The results of the three collectors are merged into one set before the operator sees them. There is one candidate per name, listing every source that named it (sorted, without repeats), and each source's evidence stays its own: certificate counts and passive DNS observation counts add up, the newest certificate is the one shown, the passive DNS times widen to cover both sources, and roles are joined, so one source never erases what another said. The merge also marks which names the warrant's scope would permit, so the operator can see what could ever be checked; that mark is only read from the scope, never written to it, and nothing is resolved or contacted because of it. Names beyond `discovery.max_candidates` are left out in name order and counted, record and skipped counters add up, and the merged result is truncated if any input was. A candidate with an invalid name or no known source is counted as invalid, and every candidate comes out unverified.
 
 **Active-safe enumeration (tier: active-safe).** Through the enforced transport only.
-- Resolve in-scope hostnames and confirm which are live.
+- Resolve in-scope hostnames and confirm which are live. A name is looked up only after the warrant has been asked about it, and the answer is judged before anything is reported; see [Name lookups](04-authorization-flow.md#name-lookups).
 - Detect services and read banners on common ports, without aggressive port sweeps.
 - TLS handshakes to read the certificate and negotiated parameters.
 - HTTP(S) requests for status, headers and server identification, fetching only normal resources.

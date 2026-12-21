@@ -322,10 +322,11 @@ func versionRange(lo, hi uint16) string {
 }
 
 // probe is the one place a raw connection is made. In order it checks the
-// target is one a probe may contact at all, takes a slot under the rate limits,
-// has the engine decide and record the connection, and only then connects, to
-// an address that has been checked against the warrant. use is given the open
-// connection and what it is connected to; the connection is closed behind it.
+// target is one a probe may contact at all, begins (a slot under the rate
+// limits, then the engine's decision and its audit record), and only then
+// connects, to an address that has been checked against the warrant. use is
+// given the open connection and what it is connected to; the connection is
+// closed behind it.
 //
 // The order is the same as for HTTP and for the same reasons: the wait comes
 // first so a queued probe cannot outlive its warrant, and the decision comes
@@ -333,33 +334,14 @@ func versionRange(lo, hi uint16) string {
 // not cover. The tests read this function to keep that order.
 func (p *Prober) probe(ctx context.Context, host string, port int, action, detail string,
 	use func(ctx context.Context, conn net.Conn, remote netip.AddrPort) error) error {
-	l := p.layer
-	if err := l.checkProbeTarget(host, port); err != nil {
+	if err := p.layer.checkProbeTarget(host, port); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
-		// Nothing can be sent, so nothing is recorded as allowed.
-		return err
-	}
-	// One budget for the whole probe, as for an HTTP request.
-	ctx, cancel := context.WithTimeout(ctx, l.timeouts.Request.D())
-	defer cancel()
-
-	if err := l.limiter.wait(ctx, host); err != nil {
-		return err
-	}
-	err := l.engine.Decide(authz.Request{
-		WarrantID: p.check.WarrantID,
-		RunID:     p.check.RunID,
-		Tier:      p.check.Tier,
-		Approval:  p.check.Approval,
-		Host:      host,
-		Action:    action,
-		Detail:    detail,
-	}, l.now())
+	ctx, cancel, err := p.begin(ctx, host, action, detail)
 	if err != nil {
-		return refusal(err)
+		return err
 	}
+	defer cancel()
 	conn, err := p.dialer.open(ctx, host, uint16(port)) //nolint:gosec // port was checked against the settings' lists, all 1-65535
 	if err != nil {
 		return err
@@ -374,6 +356,46 @@ func (p *Prober) probe(ctx context.Context, host string, port int, action, detai
 		return fmt.Errorf("connected, but the address connected to cannot be read: %w", err)
 	}
 	return use(ctx, conn, remote)
+}
+
+// begin is how every operation of a prober starts, the raw connections and the
+// name lookups alike: one budget for the whole operation, a slot under the rate
+// limits, and then the engine's decision, which it records in the audit log. It
+// returns the context to work under and the function that releases it. Nothing
+// that reaches past the layer happens before begin has returned, and when it
+// returns an error nothing may.
+//
+// The slot is taken before the decision, so the decision is made right before
+// the operation: a decision followed by a wait could be carried past the end of
+// the warrant's window or its revocation. The price is that an operation the
+// engine then refuses has used up a slot, which only ever slows scanning down.
+// The tests read this function to keep that order.
+func (p *Prober) begin(ctx context.Context, host, action, detail string) (context.Context, context.CancelFunc, error) {
+	l := p.layer
+	if err := ctx.Err(); err != nil {
+		// Nothing can be sent, so nothing is recorded as allowed.
+		return nil, nil, err
+	}
+	// One budget for the whole operation, as for an HTTP request.
+	ctx, cancel := context.WithTimeout(ctx, l.timeouts.Request.D())
+	if err := l.limiter.wait(ctx, host); err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	err := l.engine.Decide(authz.Request{
+		WarrantID: p.check.WarrantID,
+		RunID:     p.check.RunID,
+		Tier:      p.check.Tier,
+		Approval:  p.check.Approval,
+		Host:      host,
+		Action:    action,
+		Detail:    detail,
+	}, l.now())
+	if err != nil {
+		cancel()
+		return nil, nil, refusal(err)
+	}
+	return ctx, cancel, nil
 }
 
 // checkProbeTarget refuses what a probe never connects to, whatever the

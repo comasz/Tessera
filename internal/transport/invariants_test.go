@@ -216,57 +216,97 @@ func callSites(t *testing.T, name string) []string {
 	return sites
 }
 
-func TestEveryRawConnectionIsCheckedWaitedDecidedThenDialled(t *testing.T) {
-	// The one function that makes a raw connection checks the target, takes its
-	// slot under the rate limits, has the engine decide, and only then opens the
-	// connection, each exactly once and in that order.
-	for name, f := range parsePackage(t) {
-		for _, d := range f.Decls {
-			fn, ok := d.(*ast.FuncDecl)
-			if !ok || name != "probe.go" || fn.Name.Name != "probe" {
-				continue
-			}
-			pos := map[string][]token.Pos{}
-			ast.Inspect(fn, func(n ast.Node) bool {
-				if call, ok := n.(*ast.CallExpr); ok {
-					if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
-						switch {
-						case sel.Sel.Name == "checkProbeTarget":
-							pos["check"] = append(pos["check"], call.Pos())
-						case sel.Sel.Name == "wait" && isLimiter(sel.X):
-							pos["wait"] = append(pos["wait"], call.Pos())
-						case sel.Sel.Name == "Decide":
-							pos["decide"] = append(pos["decide"], call.Pos())
-						case sel.Sel.Name == "open":
-							pos["open"] = append(pos["open"], call.Pos())
-						}
-					}
-				}
+// calledIn returns, for the named function of the named file, the position of
+// each call it makes of each method or function in names, by name. A call of a
+// function of this package and a call of a method both count.
+func calledIn(t *testing.T, file, fn string, names ...string) map[string][]token.Pos {
+	t.Helper()
+	files := parsePackage(t)
+	f, ok := files[file]
+	if !ok {
+		t.Fatalf("%s was not found", file)
+	}
+	pos := map[string][]token.Pos{}
+	found := false
+	for _, d := range f.Decls {
+		decl, ok := d.(*ast.FuncDecl)
+		if !ok || decl.Name.Name != fn {
+			continue
+		}
+		found = true
+		ast.Inspect(decl, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
 				return true
-			})
-			for _, step := range []string{"check", "wait", "decide", "open"} {
-				if len(pos[step]) != 1 {
-					t.Fatalf("probe must %s exactly once, found %d", step, len(pos[step]))
+			}
+			var called string
+			var onLimiter bool
+			switch fun := call.Fun.(type) {
+			case *ast.SelectorExpr: // a method, or a function of another package
+				called, onLimiter = fun.Sel.Name, isLimiter(fun.X)
+			case *ast.Ident: // a function of this package
+				called = fun.Name
+			default:
+				return true
+			}
+			for _, name := range names {
+				switch {
+				case called != name:
+				case name == "wait" && !onLimiter:
+				default:
+					pos[name] = append(pos[name], call.Pos())
 				}
 			}
-			if pos["check"][0] > pos["wait"][0] || pos["wait"][0] > pos["decide"][0] || pos["decide"][0] > pos["open"][0] {
-				t.Fatal("probe must check the target, wait for the rate limit, decide, and only then open the connection")
-			}
-			return
+			return true
+		})
+	}
+	if !found {
+		t.Fatalf("%s has no function %s", file, fn)
+	}
+	return pos
+}
+
+// inOrder fails unless every step is called exactly once in fn, in the order
+// given.
+func inOrder(t *testing.T, file, fn string, steps ...string) {
+	t.Helper()
+	pos := calledIn(t, file, fn, steps...)
+	for _, step := range steps {
+		if len(pos[step]) != 1 {
+			t.Fatalf("%s must call %s exactly once, found %d", fn, step, len(pos[step]))
 		}
 	}
-	t.Fatal("the probe function was not found")
+	for i := 1; i < len(steps); i++ {
+		if pos[steps[i-1]][0] > pos[steps[i]][0] {
+			t.Fatalf("%s must call %s before %s", fn, steps[i-1], steps[i])
+		}
+	}
+}
+
+func TestEveryRawConnectionIsCheckedBegunThenDialled(t *testing.T) {
+	// The one function that makes a raw connection checks the target, begins
+	// (budget, rate limit slot, the engine's decision), and only then opens the
+	// connection, each exactly once and in that order.
+	inOrder(t, "probe.go", "probe", "checkProbeTarget", "begin", "open")
+}
+
+func TestEveryRawOperationBeginsByWaitingForTheRateLimitAndThenDeciding(t *testing.T) {
+	// begin is the start of every operation of a prober. It takes its slot under
+	// the rate limits once and has the engine decide once, in that order, so a
+	// wait can never carry an operation past the end of its warrant.
+	inOrder(t, "probe.go", "begin", "wait", "Decide")
 }
 
 func TestConnectionsAreOnlyOpenedFromTheTwoGuardedPaths(t *testing.T) {
 	// dialer.open is the one way a connection is made. The HTTP transport reaches
 	// it through DialContext, behind the enforcer's wait and decision, and a raw
 	// probe through probe, behind its own. Nothing else may call it, and the
-	// steps beneath it (the answer check and the connect) are only reached
-	// through it.
+	// connect beneath it is only reached through it. The lookup and the check of
+	// its answer (verified) are reached through open, and by a name lookup, which
+	// makes no connection and has its own test below.
 	want := map[string][]string{
 		"open":     {"dial.go DialContext", "probe.go probe"},
-		"verified": {"dial.go open"},
+		"verified": {"dial.go open", "resolve.go Resolve"},
 		"connect":  {"dial.go open"},
 	}
 	for name, sites := range want {
@@ -284,6 +324,30 @@ func TestConnectionsAreOnlyOpenedFromTheTwoGuardedPaths(t *testing.T) {
 				t.Errorf("%s is called from %v, want only %v", name, got, sites)
 			}
 		}
+	}
+}
+
+func TestANameLookupChecksItsHostBeginsAndOnlyThenLooksUp(t *testing.T) {
+	// A lookup of a name in scope is held to the order a connection is: the host
+	// is checked, the operation begins (budget, rate limit slot, decision and
+	// record), and only then is the name looked up and its answer judged. It
+	// makes no connection of its own.
+	inOrder(t, "resolve.go", "Resolve", "checkProbeHost", "begin", "verified")
+	pos := calledIn(t, "resolve.go", "Resolve", "open", "connect", "dialTCP", "DialContext", "LookupNetIP")
+	for name, at := range pos {
+		if len(at) != 0 {
+			t.Errorf("Resolve calls %s, which is for connecting or for looking up a name outside the answer check", name)
+		}
+	}
+}
+
+func TestNamesAreLookedUpInOnePlace(t *testing.T) {
+	// The resolver is asked only in verified, which judges the whole answer
+	// before it returns it. A second place that looked a name up would hand a
+	// scanner addresses nobody had checked.
+	got := callSites(t, "LookupNetIP")
+	if len(got) != 1 || got[0] != "dial.go verified" {
+		t.Errorf("LookupNetIP is called from %v, want only dial.go verified", got)
 	}
 }
 
@@ -388,12 +452,12 @@ func TestTLSIsOnlyLaidOverTheGuardedConnectionAndVerificationIsOnlySkippedOnce(t
 func TestTheEngineIsAskedInOnePlaceForEachKindOfRequest(t *testing.T) {
 	// Each way of asking the engine has one call site, so a new route onto the
 	// network cannot decide (or skip deciding) by a path nobody reads. A request
-	// to a target is decided in the client's decide and in a probe; a passive
+	// to a target is decided in the client's decide and in a prober's begin; a passive
 	// lookup at a source only in the client's decide; and the address check for
 	// either kind only in checkAnswer, which verified and control both use.
 	want := map[string][]string{
 		"decide":            {"http.go RoundTrip"},
-		"Decide":            {"http.go decide", "probe.go probe"},
+		"Decide":            {"http.go decide", "probe.go begin"},
 		"DecideSource":      {"http.go decide"},
 		"CheckResolved":     {"dial.go checkAnswer"},
 		"CheckSourceAnswer": {"dial.go checkAnswer"},

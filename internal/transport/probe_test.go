@@ -562,18 +562,20 @@ func TestTheProbePortsAreTheSettingsPortLists(t *testing.T) {
 	}
 }
 
+// notPlainHosts are written in ways a probe or a lookup never accepts as a host.
+var notPlainHosts = []string{
+	"", " ", " 127.0.0.1", "127.0.0.1 ", "127.0.0.1:80", "http://127.0.0.1", "127.0.0.1/8",
+	"[::1]", "[2001:db8::1]", "fe80::1%eth0", "user@app.example.com", "app.example.com/path",
+	"app.example.com:443", "app example.com", "app..example.com", ".example.com", "-a.example.com",
+	"a-.example.com", "app.exa\x00mple.com", "app.example.com\r\nX: y", "bücher.example.com", "*.example.com",
+	strings.Repeat("a", 64) + ".example.com", strings.Repeat("a.", 130) + "com",
+	// Forms of an address that are not written the way Go reads one. Systems
+	// disagree on what these mean, so none may reach a resolver as a name.
+	"127.1", "0x7f.1", "0x7f000001", "2130706433", "017700000001", "1.2.3", "1.2.3.4.5", "app.example.123",
+}
+
 func TestProbesRefuseHostsThatAreNotPlainNamesOrAddresses(t *testing.T) {
-	long := strings.Repeat("a", 64) + ".example.com"
-	for _, host := range []string{
-		"", " ", " 127.0.0.1", "127.0.0.1 ", "127.0.0.1:80", "http://127.0.0.1", "127.0.0.1/8",
-		"[::1]", "[2001:db8::1]", "fe80::1%eth0", "user@app.example.com", "app.example.com/path",
-		"app.example.com:443", "app example.com", "app..example.com", ".example.com", "-a.example.com",
-		"a-.example.com", "app.exa\x00mple.com", "app.example.com\r\nX: y", "bücher.example.com", "*.example.com",
-		long, strings.Repeat("a.", 130) + "com",
-		// Forms of an address that are not written the way Go reads one. Systems
-		// disagree on what these mean, so none may reach a resolver as a name.
-		"127.1", "0x7f.1", "0x7f000001", "2130706433", "017700000001", "1.2.3", "1.2.3.4.5", "app.example.123",
-	} {
+	for _, host := range notPlainHosts {
 		eachKind(t, func(t *testing.T, k probeKind) {
 			e := newEnv(t, []string{"127.0.0.1", "*.example.com", "app.example.com"}, authz.TierActiveSafe,
 				withDNS(map[string]string{"127.1": "127.0.0.1", "0x7f.1": "127.0.0.1"}))

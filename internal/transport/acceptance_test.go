@@ -2,8 +2,8 @@ package transport
 
 // These tests walk the acceptance checklist in docs/01-scanner-spec.md for the
 // transport: every refusal is run through every way onto the network (a GET, a
-// HEAD, a banner read and a TLS handshake), and the audit log is counted
-// against what actually reached a server.
+// HEAD, a banner read, a TLS handshake and a name lookup), and the audit log is
+// counted against what actually reached a server.
 //
 // A refused attempt is judged by what the target's listener saw, not by the
 // error alone: the listener counts TCP connections, so a connection that was
@@ -27,10 +27,14 @@ import (
 type door struct {
 	name  string
 	reach func(e *env, ctx context.Context, c Check, host string, port int) error
+	// noContact marks a door that asks about a host without connecting to it. A
+	// permitted attempt through it is a decision and a lookup, and no server sees
+	// anything.
+	noContact bool
 }
 
 func httpDoor(name string, do func(*Client, context.Context, string) (*Response, error)) door {
-	return door{name, func(e *env, ctx context.Context, c Check, host string, port int) error {
+	return door{name: name, reach: func(e *env, ctx context.Context, c Check, host string, port int) error {
 		cl, err := e.layer.Client(c)
 		if err != nil {
 			return err
@@ -43,7 +47,7 @@ func httpDoor(name string, do func(*Client, context.Context, string) (*Response,
 var doors = []door{
 	httpDoor("http get", (*Client).Get),
 	httpDoor("http head", (*Client).Head),
-	{"banner", func(e *env, ctx context.Context, c Check, host string, port int) error {
+	{name: "banner", reach: func(e *env, ctx context.Context, c Check, host string, port int) error {
 		p, err := e.layer.Prober(c)
 		if err != nil {
 			return err
@@ -51,12 +55,21 @@ var doors = []door{
 		_, err = p.Banner(ctx, host, port)
 		return err
 	}},
-	{"handshake", func(e *env, ctx context.Context, c Check, host string, port int) error {
+	{name: "handshake", reach: func(e *env, ctx context.Context, c Check, host string, port int) error {
 		p, err := e.layer.Prober(c)
 		if err != nil {
 			return err
 		}
 		_, err = p.Handshake(ctx, host, port, HandshakeOptions{})
+		return err
+	}},
+	// A name lookup has no port. It is held to the same refusals as the rest.
+	{name: "resolve", noContact: true, reach: func(e *env, ctx context.Context, c Check, host string, _ int) error {
+		p, err := e.layer.Prober(c)
+		if err != nil {
+			return err
+		}
+		_, err = p.Resolve(ctx, host)
 		return err
 	}},
 }
@@ -300,6 +313,12 @@ func TestEveryDoorWorksWhenTheWarrantCoversIt(t *testing.T) {
 		},
 	}
 	servers["http head"] = servers["http get"]
+	// Nothing is connected to by a lookup, so the listener beside it must stay
+	// unreached.
+	servers["resolve"] = func(e *env) (int, func() int64) {
+		s := e.listenRaw(silent)
+		return s.port, s.accepted.Load
+	}
 
 	cases := []struct {
 		name    string
@@ -330,8 +349,12 @@ func TestEveryDoorWorksWhenTheWarrantCoversIt(t *testing.T) {
 					// succeed too; anything else here means the controls are broken.
 					t.Fatalf("a permitted request failed: %v", err)
 				}
-				if got := contacts(); got != 1 {
-					t.Fatalf("%d contacts, want 1", got)
+				want := int64(1)
+				if d.noContact {
+					want = 0
+				}
+				if got := contacts(); got != want {
+					t.Fatalf("%d contacts, want %d", got, want)
 				}
 				recs := e.records()
 				if len(recs) != 1 || recs[0].Entry.Outcome != authz.OutcomeAllowed || recs[0].Entry.WarrantID != "w-1" ||
