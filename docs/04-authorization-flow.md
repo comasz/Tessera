@@ -37,7 +37,7 @@ Every box that touches a target sits behind the scope resolver. There is no path
 
 ## What the audit log holds
 
-One record for each request that was attempted, whichever door it used (a GET, a HEAD, a banner read or a TLS handshake), allowed or refused, with the warrant id, the run, the tier and the host.
+One record for each request that was attempted, whichever door it used (a GET, a HEAD, a banner read, a TLS handshake or a name lookup), allowed or refused, with the warrant id, the run, the tier and the host.
 
 - **A redirect hop is a request.** A chain of three hops is three records.
 - **A refusal on the name is one record.** The host is judged before it is looked up, so a refused host is never resolved.
@@ -55,7 +55,7 @@ The wait comes before the decision, not after it. A request that waited after be
 
 A request whose wait would run past the time it has left is not sent. It fails with a rate-limit error, and because nothing was attempted nothing is recorded as allowed. Hosts are limited by name, with case, a trailing dot and the IPv4-in-IPv6 spelling of an address treated as the same host.
 
-Limiting by name is not enough on its own: a wildcard scope can hold any number of names that all point at one machine, and each name would have a budget of its own. So every connection also takes a slot under a third limit, `per_address_per_second`, keyed on the IP address the name resolved to (an IPv4-in-IPv6 spelling and an IPv6 zone count as the same address). The slot is taken after the address has been checked against the warrant and just before the connection is made. The socket-level address check that follows judges the warrant again, so a warrant that ended or was revoked while the connection queued still stops it. This wait comes out of the dial timeout: if the address is too busy to be reached within it, the connection fails with the same rate-limit error and nothing is sent. If a name resolves to several addresses, one that is held back is skipped in favour of the next. Rate-limited connections are not audited, for the same reason as above.
+Limiting by name is not enough on its own: a wildcard scope can hold any number of names that all point at one machine, and each name would have a budget of its own. So every connection also takes a slot under a third limit, `per_address_per_second`, keyed on the IP address the name resolved to (an IPv4-in-IPv6 spelling and an IPv6 zone count as the same address). The slot is taken after the address has been checked against the warrant and just before the connection is made. The socket-level address check that follows judges the warrant again, so a warrant that ended or was revoked while the connection queued still stops it. This wait comes out of the dial timeout: if the address is too busy to be reached within it, the connection fails with the same rate-limit error and nothing is sent. If a name resolves to several addresses, one that is held back is skipped in favour of the next. Rate-limited connections are not audited, for the same reason as above. A name lookup (see below) takes its slot under the global and the per-host limit like any request; it makes no connection, so it takes none under the address limit.
 
 ## Redirects and DNS answers
 
@@ -112,6 +112,32 @@ Two rules are specific to raw connections.
 - **Only listed ports.** A probe connects only to the ports in the settings (`checks.ports` and `checks.exposed_ports`), so a scan cannot turn into a port sweep. The settings also bound how much of a banner is read and for how long (`tcp.max_banner_bytes`, `tcp.banner_timeout`), so a server cannot keep a probe reading.
 
 A handshake reads the certificate whatever it is, including one that has expired, is self-signed or belongs to another name. It does not stop there: the chain is checked against the trusted roots afterwards and the reason it is not trusted is reported with the certificate. A host name must be written as a plain name or in the usual form of an address; forms such as `127.1` that different systems read differently are refused.
+
+## Name lookups
+
+Enumeration starts by asking which names in scope exist and where they point. That is a door of its own, `Prober.Resolve`, because a lookup is an operation the audit log has to show: the name goes to a resolver, and from there to whatever name servers answer for it. It opens no connection and sends nothing to any address it finds.
+
+It starts exactly as a probe does: a slot under the rate limits, then the engine decides it and writes the record (action `dns-resolve`), and only then is the name looked up. A name the warrant does not cover is therefore never handed to a resolver, a lookup that cannot be recorded is not made, and a warrant that ended or was revoked while the lookup queued stops it. The tier is the check's own, so a passive check gets no prober and cannot ask.
+
+The answer is judged the way an answer is before a connection (see [What counts as a public address](#what-counts-as-a-public-address)). Every address in it must be public or named by the warrant, and one that is not refuses the whole answer: nothing is reported, the refusal is a second record (`dns-recheck`, with the same warrant id), and the error says which kind of address it was. An answer with no address in it is refused as well, as when connecting. A host written as an address is not looked up but judged: it is reported as itself if the warrant permits it, under the same two records, and the record says that no lookup was needed.
+
+Three outcomes are told apart.
+
+- **A report.** The addresses, in order, each once, an IPv4 address that arrived as IPv4-in-IPv6 written as IPv4. At most `network.max_resolved_addresses` are reported (default 16); the rest are marked as left out. The cut is only in what is reported: the whole answer is judged first, so an address past the limit can still refuse it.
+- **A name that does not exist.** When the resolver answers definitely that the name has no address (`ErrNoSuchHost`), one record shows the decision and there is nothing to re-check. It is not a refusal. A timeout or a server failure is neither this nor a refusal, just an error, and the lookup is held to `timeouts.dial` like the lookup before a connection.
+- **A refusal.** As above, wrapping the engine's reason.
+
+A host that is not a plain name or an address in its usual form (the same rule as for probes), and a lookup whose context had already ended, fail before a decision, so nothing is recorded and nothing was asked.
+
+A report is not a permit. A name in scope vouches for any public address it points at, which for a name that someone else controls can be any number of machines, so nothing in Tessera takes an address from a report as a reason to contact it. A probe or request for the name looks it up again and connects to an address that was checked then; a scanner that wants to know whether a name is live asks about the name, never about each of its addresses.
+
+```json
+{
+  "network": {
+    "max_resolved_addresses": 16
+  }
+}
+```
 
 ## Passive lookups at a third-party source
 
