@@ -216,46 +216,78 @@ func callSites(t *testing.T, name string) []string {
 	return sites
 }
 
-func TestEveryRawConnectionIsCheckedWaitedDecidedThenDialled(t *testing.T) {
-	// The one function that makes a raw connection checks the target, takes its
-	// slot under the rate limits, has the engine decide, and only then opens the
-	// connection, each exactly once and in that order.
-	for name, f := range parsePackage(t) {
-		for _, d := range f.Decls {
-			fn, ok := d.(*ast.FuncDecl)
-			if !ok || name != "probe.go" || fn.Name.Name != "probe" {
-				continue
-			}
-			pos := map[string][]token.Pos{}
-			ast.Inspect(fn, func(n ast.Node) bool {
-				if call, ok := n.(*ast.CallExpr); ok {
-					if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
-						switch {
-						case sel.Sel.Name == "checkProbeTarget":
-							pos["check"] = append(pos["check"], call.Pos())
-						case sel.Sel.Name == "wait" && isLimiter(sel.X):
-							pos["wait"] = append(pos["wait"], call.Pos())
-						case sel.Sel.Name == "Decide":
-							pos["decide"] = append(pos["decide"], call.Pos())
-						case sel.Sel.Name == "open":
-							pos["open"] = append(pos["open"], call.Pos())
-						}
-					}
-				}
+// calledIn returns, for the named function of the named file, the position of
+// each call it makes of each method or function in names, by name.
+func calledIn(t *testing.T, file, fn string, names ...string) map[string][]token.Pos {
+	t.Helper()
+	files := parsePackage(t)
+	f, ok := files[file]
+	if !ok {
+		t.Fatalf("%s was not found", file)
+	}
+	pos := map[string][]token.Pos{}
+	found := false
+	for _, d := range f.Decls {
+		decl, ok := d.(*ast.FuncDecl)
+		if !ok || decl.Name.Name != fn {
+			continue
+		}
+		found = true
+		ast.Inspect(decl, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
 				return true
-			})
-			for _, step := range []string{"check", "wait", "decide", "open"} {
-				if len(pos[step]) != 1 {
-					t.Fatalf("probe must %s exactly once, found %d", step, len(pos[step]))
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			for _, name := range names {
+				switch {
+				case sel.Sel.Name != name:
+				case name == "wait" && !isLimiter(sel.X):
+				default:
+					pos[name] = append(pos[name], call.Pos())
 				}
 			}
-			if pos["check"][0] > pos["wait"][0] || pos["wait"][0] > pos["decide"][0] || pos["decide"][0] > pos["open"][0] {
-				t.Fatal("probe must check the target, wait for the rate limit, decide, and only then open the connection")
-			}
-			return
+			return true
+		})
+	}
+	if !found {
+		t.Fatalf("%s has no function %s", file, fn)
+	}
+	return pos
+}
+
+// inOrder fails unless every step is called exactly once in fn, in the order
+// given.
+func inOrder(t *testing.T, file, fn string, steps ...string) {
+	t.Helper()
+	pos := calledIn(t, file, fn, steps...)
+	for _, step := range steps {
+		if len(pos[step]) != 1 {
+			t.Fatalf("%s must call %s exactly once, found %d", fn, step, len(pos[step]))
 		}
 	}
-	t.Fatal("the probe function was not found")
+	for i := 1; i < len(steps); i++ {
+		if pos[steps[i-1]][0] > pos[steps[i]][0] {
+			t.Fatalf("%s must call %s before %s", fn, steps[i-1], steps[i])
+		}
+	}
+}
+
+func TestEveryRawConnectionIsCheckedBegunThenDialled(t *testing.T) {
+	// The one function that makes a raw connection checks the target, begins
+	// (budget, rate limit slot, the engine's decision), and only then opens the
+	// connection, each exactly once and in that order.
+	inOrder(t, "probe.go", "probe", "checkProbeTarget", "begin", "open")
+}
+
+func TestEveryRawOperationBeginsByWaitingForTheRateLimitAndThenDeciding(t *testing.T) {
+	// begin is the start of every operation of a prober. It takes its slot under
+	// the rate limits once and has the engine decide once, in that order, so a
+	// wait can never carry an operation past the end of its warrant.
+	inOrder(t, "probe.go", "begin", "wait", "Decide")
 }
 
 func TestConnectionsAreOnlyOpenedFromTheTwoGuardedPaths(t *testing.T) {
@@ -388,12 +420,12 @@ func TestTLSIsOnlyLaidOverTheGuardedConnectionAndVerificationIsOnlySkippedOnce(t
 func TestTheEngineIsAskedInOnePlaceForEachKindOfRequest(t *testing.T) {
 	// Each way of asking the engine has one call site, so a new route onto the
 	// network cannot decide (or skip deciding) by a path nobody reads. A request
-	// to a target is decided in the client's decide and in a probe; a passive
+	// to a target is decided in the client's decide and in a prober's begin; a passive
 	// lookup at a source only in the client's decide; and the address check for
 	// either kind only in checkAnswer, which verified and control both use.
 	want := map[string][]string{
 		"decide":            {"http.go RoundTrip"},
-		"Decide":            {"http.go decide", "probe.go probe"},
+		"Decide":            {"http.go decide", "probe.go begin"},
 		"DecideSource":      {"http.go decide"},
 		"CheckResolved":     {"dial.go checkAnswer"},
 		"CheckSourceAnswer": {"dial.go checkAnswer"},
