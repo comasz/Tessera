@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -67,7 +68,8 @@ func (f *fakeResolver) LookupNetIP(ctx context.Context, _, host string) ([]netip
 	if as, ok := f.answers[key]; ok {
 		return append([]netip.Addr(nil), as...), nil
 	}
-	return nil, errors.New("no such host (fake resolver)")
+	// What the system resolver says about a name that does not exist.
+	return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
 }
 
 // Calls returns the names looked up so far.

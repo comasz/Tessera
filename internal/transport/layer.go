@@ -57,10 +57,12 @@ type Layer struct {
 	tcp      settings.TCPSettings
 	// ports are the only ports a raw probe may connect to: the settings'
 	// common ports and exposed-service ports, and nothing else.
-	ports    map[int]struct{}
-	resolver Resolver
-	roots    *x509.CertPool
-	now      func() time.Time
+	ports map[int]struct{}
+	// maxResolved caps how many addresses the report of a name lookup holds.
+	maxResolved int
+	resolver    Resolver
+	roots       *x509.CertPool
+	now         func() time.Time
 	// limiter holds back every request that would go out faster than the
 	// settings allow. New always builds one; there is no way to leave it out.
 	limiter *limiter
@@ -103,16 +105,17 @@ func New(cfg Config) (*Layer, error) {
 		return nil, err
 	}
 	l := &Layer{
-		limiter:  lim,
-		sources:  sources,
-		engine:   cfg.Engine,
-		timeouts: cfg.Settings.Timeouts,
-		http:     cfg.Settings.HTTP,
-		tcp:      cfg.Settings.TCP,
-		ports:    probePorts(cfg.Settings.Checks),
-		resolver: cfg.Resolver,
-		roots:    cfg.RootCAs,
-		now:      cfg.Now,
+		limiter:     lim,
+		sources:     sources,
+		engine:      cfg.Engine,
+		timeouts:    cfg.Settings.Timeouts,
+		http:        cfg.Settings.HTTP,
+		tcp:         cfg.Settings.TCP,
+		ports:       probePorts(cfg.Settings.Checks),
+		maxResolved: cfg.Settings.Network.MaxResolvedAddresses,
+		resolver:    cfg.Resolver,
+		roots:       cfg.RootCAs,
+		now:         cfg.Now,
 	}
 	if l.resolver == nil {
 		l.resolver = net.DefaultResolver

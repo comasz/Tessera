@@ -217,7 +217,8 @@ func callSites(t *testing.T, name string) []string {
 }
 
 // calledIn returns, for the named function of the named file, the position of
-// each call it makes of each method or function in names, by name.
+// each call it makes of each method or function in names, by name. A call of a
+// function of this package and a call of a method both count.
 func calledIn(t *testing.T, file, fn string, names ...string) map[string][]token.Pos {
 	t.Helper()
 	files := parsePackage(t)
@@ -238,14 +239,20 @@ func calledIn(t *testing.T, file, fn string, names ...string) map[string][]token
 			if !ok {
 				return true
 			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok {
+			var called string
+			var onLimiter bool
+			switch fun := call.Fun.(type) {
+			case *ast.SelectorExpr: // a method, or a function of another package
+				called, onLimiter = fun.Sel.Name, isLimiter(fun.X)
+			case *ast.Ident: // a function of this package
+				called = fun.Name
+			default:
 				return true
 			}
 			for _, name := range names {
 				switch {
-				case sel.Sel.Name != name:
-				case name == "wait" && !isLimiter(sel.X):
+				case called != name:
+				case name == "wait" && !onLimiter:
 				default:
 					pos[name] = append(pos[name], call.Pos())
 				}
@@ -294,11 +301,12 @@ func TestConnectionsAreOnlyOpenedFromTheTwoGuardedPaths(t *testing.T) {
 	// dialer.open is the one way a connection is made. The HTTP transport reaches
 	// it through DialContext, behind the enforcer's wait and decision, and a raw
 	// probe through probe, behind its own. Nothing else may call it, and the
-	// steps beneath it (the answer check and the connect) are only reached
-	// through it.
+	// connect beneath it is only reached through it. The lookup and the check of
+	// its answer (verified) are reached through open, and by a name lookup, which
+	// makes no connection and has its own test below.
 	want := map[string][]string{
 		"open":     {"dial.go DialContext", "probe.go probe"},
-		"verified": {"dial.go open"},
+		"verified": {"dial.go open", "resolve.go Resolve"},
 		"connect":  {"dial.go open"},
 	}
 	for name, sites := range want {
@@ -316,6 +324,30 @@ func TestConnectionsAreOnlyOpenedFromTheTwoGuardedPaths(t *testing.T) {
 				t.Errorf("%s is called from %v, want only %v", name, got, sites)
 			}
 		}
+	}
+}
+
+func TestANameLookupChecksItsHostBeginsAndOnlyThenLooksUp(t *testing.T) {
+	// A lookup of a name in scope is held to the order a connection is: the host
+	// is checked, the operation begins (budget, rate limit slot, decision and
+	// record), and only then is the name looked up and its answer judged. It
+	// makes no connection of its own.
+	inOrder(t, "resolve.go", "Resolve", "checkProbeHost", "begin", "verified")
+	pos := calledIn(t, "resolve.go", "Resolve", "open", "connect", "dialTCP", "DialContext", "LookupNetIP")
+	for name, at := range pos {
+		if len(at) != 0 {
+			t.Errorf("Resolve calls %s, which is for connecting or for looking up a name outside the answer check", name)
+		}
+	}
+}
+
+func TestNamesAreLookedUpInOnePlace(t *testing.T) {
+	// The resolver is asked only in verified, which judges the whole answer
+	// before it returns it. A second place that looked a name up would hand a
+	// scanner addresses nobody had checked.
+	got := callSites(t, "LookupNetIP")
+	if len(got) != 1 || got[0] != "dial.go verified" {
+		t.Errorf("LookupNetIP is called from %v, want only dial.go verified", got)
 	}
 }
 
