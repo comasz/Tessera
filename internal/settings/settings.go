@@ -57,6 +57,9 @@ type Settings struct {
 	TCP TCPSettings `json:"tcp"`
 	// Discovery bounds what the passive collectors keep from a public source.
 	Discovery DiscoverySettings `json:"discovery"`
+	// Enum bounds an active-safe enumeration run: how many names it looks at, how
+	// many at once, and which ports tell it that a name is live.
+	Enum EnumSettings `json:"enum"`
 	// Checks holds check defaults and thresholds.
 	Checks CheckSettings `json:"checks"`
 }
@@ -190,6 +193,32 @@ func KnownSources() []string {
 	return []string{SourceCertificateTransparency, SourcePassiveDNS, SourcePublicRecords}
 }
 
+// EnumSettings bound an enumeration run. A run asks about names a warrant covers,
+// and these limits say how many, how fast and how far: the transport's rate
+// limits still apply on top, and every contact is still decided and recorded by
+// the authorization engine.
+type EnumSettings struct {
+	// MaxHosts caps how many names one liveness run looks at (default 200,
+	// between 1 and 5000). The warrant's own host names come first, then the names
+	// a passive source found, in name order; names past the cap are left unchecked
+	// and counted. Every name costs one lookup and at most one connection attempt
+	// for each of LivenessPorts, so the cap bounds what one run does to the
+	// network.
+	MaxHosts int `json:"max_hosts"`
+	// Concurrency is how many names are checked at the same time (default 4,
+	// between 1 and 32). A silent server holds its slot until tcp.banner_timeout
+	// passes, so a higher number makes a run shorter, not faster against any one
+	// target: the rate limits hold however many names are in flight.
+	Concurrency int `json:"concurrency"`
+	// LivenessPorts are the ports tried, in this order, to see whether a name
+	// answers (default 443 and 80). A name is tried on each until one accepts a
+	// connection, and that is the last: nothing is sent, and a name that answers
+	// on the first port is contacted once. At most four, each one of checks.ports,
+	// so a liveness check cannot become a port sweep. An empty list turns the
+	// liveness check off, which is what to do after emptying checks.ports.
+	LivenessPorts []int `json:"liveness_ports"`
+}
+
 // CheckSettings are check defaults and thresholds.
 type CheckSettings struct {
 	// DefaultTier is the tier a new run starts at (default "passive").
@@ -236,6 +265,11 @@ func Default() Settings {
 		Discovery: DiscoverySettings{
 			MaxRecords:    20000,
 			MaxCandidates: 5000,
+		},
+		Enum: EnumSettings{
+			MaxHosts:      200,
+			Concurrency:   4,
+			LivenessPorts: []int{443, 80},
 		},
 		Checks: CheckSettings{
 			DefaultTier:        authz.TierPassive.String(),
@@ -328,6 +362,9 @@ func (s Settings) Validate() error {
 		return err
 	}
 	if err := s.Discovery.validate(); err != nil {
+		return err
+	}
+	if err := s.Enum.validate(s.Checks.Ports); err != nil {
 		return err
 	}
 	t, err := authz.ParseTier(s.Checks.DefaultTier)
@@ -427,6 +464,42 @@ func (d DiscoverySettings) validate() error {
 		}
 		if err := validSourceHost(d.Sources[name]); err != nil {
 			return fmt.Errorf("discovery.sources.%s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// Bounds for the enumeration settings. MaxLivenessPorts is exported because the
+// enum package holds a run to it as well, so the two cannot drift apart.
+const (
+	minEnumHosts = 1
+	maxEnumHosts = 5000
+	minEnumConc  = 1
+	maxEnumConc  = 32
+	// MaxLivenessPorts is the most ports a liveness run may try on one name.
+	MaxLivenessPorts = 4
+)
+
+// validate checks the enumeration settings against the ports the operator
+// listed for checks, which are the only ones a probe may connect to.
+func (e EnumSettings) validate(allowed []int) error {
+	if e.MaxHosts < minEnumHosts || e.MaxHosts > maxEnumHosts {
+		return fmt.Errorf("enum.max_hosts must be between %d and %d", minEnumHosts, maxEnumHosts)
+	}
+	if e.Concurrency < minEnumConc || e.Concurrency > maxEnumConc {
+		return fmt.Errorf("enum.concurrency must be between %d and %d", minEnumConc, maxEnumConc)
+	}
+	// An empty list is allowed and turns the liveness check off, so that probing
+	// can still be switched off altogether by emptying checks.ports.
+	if n := len(e.LivenessPorts); n > MaxLivenessPorts {
+		return fmt.Errorf("enum.liveness_ports must list at most %d ports", MaxLivenessPorts)
+	}
+	if err := checkPorts("enum.liveness_ports", e.LivenessPorts); err != nil {
+		return err
+	}
+	for _, p := range e.LivenessPorts {
+		if !slices.Contains(allowed, p) {
+			return fmt.Errorf("enum.liveness_ports: port %d is not in checks.ports, which lists the ports a probe may connect to", p)
 		}
 	}
 	return nil
