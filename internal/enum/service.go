@@ -407,8 +407,9 @@ func (d *detector) scanHost(ctx context.Context, t Target) HostServices {
 	reached := false
 	for i, port := range d.cfg.Ports {
 		if ctx.Err() != nil {
-			h.Ports[i].Why = whyStopped
-			continue
+			// The ports left are as unreached as those of a name never started: the
+			// end of the run says so on every one of them.
+			break
 		}
 		pr, ends := d.scanPort(ctx, t.Name, port)
 		h.Ports[i] = pr

@@ -1,6 +1,8 @@
 package enum
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,5 +71,34 @@ func TestPlainNCutsAtTheLimitItWasGiven(t *testing.T) {
 	}
 	if got := plain(strings.Repeat("y", maxWhy+5)); len([]rune(got)) != maxWhy+1 {
 		t.Errorf("plain kept %d characters, want the %d of maxWhy and the mark", len([]rune(got)), maxWhy)
+	}
+}
+
+func TestAStopperKeepsTheFirstCauseAndSaysNothingBeforeOne(t *testing.T) {
+	var s stopper
+	if s.cause() != nil || s.stopped.Load() {
+		t.Fatal("a stopper that was not stopped has a cause")
+	}
+	first, second := errors.New("first"), errors.New("second")
+	s.stop(first)
+	s.stop(second)
+	if !errors.Is(s.cause(), first) || errors.Is(s.cause(), second) || !s.stopped.Load() {
+		t.Errorf("cause = %v: the first cause is the one kept", s.cause())
+	}
+}
+
+func TestAStopperCalledFromManyWorkersKeepsOneCause(t *testing.T) {
+	var s stopper
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.stop(fmt.Errorf("cause %d", i))
+		}()
+	}
+	wg.Wait()
+	if s.cause() == nil || !strings.HasPrefix(s.cause().Error(), "cause ") {
+		t.Errorf("cause = %v", s.cause())
 	}
 }

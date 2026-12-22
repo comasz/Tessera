@@ -999,3 +999,142 @@ func TestTheTextOfAFailureIsCleanedAndBoundedInAPortToo(t *testing.T) {
 		}
 	}
 }
+
+func TestACertificateDatesAreReportedInUTCWhateverZoneTheyAreWritten(t *testing.T) {
+	zone := time.FixedZone("far", -7*3600)
+	cert := testCert("a.example.com")
+	cert.NotBefore = time.Date(2026, 1, 1, 0, 0, 0, 0, zone)
+	cert.NotAfter = time.Date(2026, 4, 1, 0, 0, 0, 0, zone)
+	p := &fakeProber{banner: listening(map[int]string{443: ""}), handshake: tlsServer(cert, nil)}
+	res := detect(t, p, liveHosts("a.example.com"), serviceCfg(443))
+	c := portOf(t, hostOf(t, res, "a.example.com"), 443).Service.TLS.Certificate
+	if !c.NotBefore.Equal(cert.NotBefore) || !c.NotAfter.Equal(cert.NotAfter) || c.NotBefore.Location() != time.UTC || c.NotAfter.Location() != time.UTC {
+		t.Errorf("dates = %v to %v", c.NotBefore, c.NotAfter)
+	}
+}
+
+func TestThePortsOfAServiceRunAreOneToSixtyFiveThousandFiveHundredAndThirtyFive(t *testing.T) {
+	for port, ok := range map[int]bool{0: false, 1: true, 65535: true, 65536: false, -1: false} {
+		cfg := serviceCfg(port)
+		_, err := DetectServices(t.Context(), &fakeProber{}, liveHosts("a.example.com"), cfg)
+		if (err == nil) != ok {
+			t.Errorf("port %d: err = %v, want accepted = %v", port, err, ok)
+		}
+	}
+}
+
+func TestANameThatHasNoAddressNowIsSaidToBeThatNotACloseNoAnswer(t *testing.T) {
+	p := &fakeProber{banner: func(context.Context, string, int) (*transport.Banner, error) { return nil, transport.ErrNoSuchHost }}
+	res := detect(t, p, liveHosts("a.example.com"), serviceCfg(22, 80))
+	h := hostOf(t, res, "a.example.com")
+	if got := portOf(t, h, 22); got.State != PortFailed || got.Why != "the name has no address now" {
+		t.Errorf("a:22 = %+v", got)
+	}
+	if got := portOf(t, h, 80); got.State != PortNotChecked || !strings.Contains(got.Why, "ended at port 22: the name has no address now") {
+		t.Errorf("a:80 = %+v", got)
+	}
+	if len(p.all()) != 1 {
+		t.Errorf("calls = %v: a name with no address is not asked about again", p.all())
+	}
+}
+
+func TestARefusalIsPassedOnInTheWordsOfTheTransportAndCleaned(t *testing.T) {
+	why := fmt.Errorf("%w: %w", transport.ErrRefused, fmt.Errorf("warrant w-1: %w\x1b[2J", authz.ErrOutOfScope))
+	p := &fakeProber{banner: func(context.Context, string, int) (*transport.Banner, error) { return nil, why }}
+	res := detect(t, p, liveHosts("a.example.com"), serviceCfg(22))
+	got := portOf(t, hostOf(t, res, "a.example.com"), 22)
+	if got.State != PortRefused || strings.ContainsRune(got.Why, 0x1b) || !strings.Contains(got.Why, "warrant w-1") {
+		t.Errorf("port = %+v", got)
+	}
+}
+
+func TestACancelAtTheFirstAskOfANameLeavesItWithoutATimeAndSaysItWasNotReached(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p := &fakeProber{banner: func(ctx context.Context, host string, port int) (*transport.Banner, error) {
+		if host == "b.example.com" {
+			cancel()
+			return nil, ctx.Err()
+		}
+		return &transport.Banner{Addr: docAddr, Data: []byte("x")}, nil
+	}}
+	res, err := DetectServices(ctx, p, liveHosts("a.example.com", "b.example.com", "c.example.com"), serviceCfg(22, 80))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	b := hostOf(t, res, "b.example.com")
+	if !b.CheckedAt.IsZero() {
+		t.Errorf("b has a time (%v): none of its ports was reached", b.CheckedAt)
+	}
+	if got := portOf(t, b, 22); got.State != PortNotChecked || got.Why != whyStopped {
+		t.Errorf("b:22 = %+v: the ask that was cut says the run was stopped while the name was checked", got)
+	}
+	if got := portOf(t, b, 80); got.State != PortNotChecked || got.Why != whyStopped {
+		t.Errorf("b:80 = %+v", got)
+	}
+	// A name that was reached keeps its time; one that never started says so in its own words.
+	if hostOf(t, res, "a.example.com").CheckedAt.IsZero() {
+		t.Error("a has no time")
+	}
+	for _, pr := range hostOf(t, res, "c.example.com").Ports {
+		if pr.State != PortNotChecked || pr.Why != "the run was stopped before this port was reached" {
+			t.Errorf("c:%d = %+v", pr.Port, pr)
+		}
+	}
+	if !hostOf(t, res, "c.example.com").CheckedAt.IsZero() {
+		t.Error("c has a time")
+	}
+}
+
+func TestPortsAfterTheEndOfTheRunInANameAlreadyStartedAreUnreached(t *testing.T) {
+	// The run ends between two ports of one name: the first was read, the rest were
+	// never reached, and each says so in the words of the run.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p := &fakeProber{banner: func(context.Context, string, int) (*transport.Banner, error) {
+		cancel() // the ask succeeds, and the context ends right after it
+		return &transport.Banner{Addr: docAddr, Data: []byte("x")}, nil
+	}}
+	res, err := DetectServices(ctx, p, liveHosts("a.example.com"), serviceCfg(22, 80, 443))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	h := hostOf(t, res, "a.example.com")
+	if portOf(t, h, 22).State != PortOpen || h.CheckedAt.IsZero() {
+		t.Errorf("a = %+v", h)
+	}
+	for _, port := range []int{80, 443} {
+		if got := portOf(t, h, port); got.State != PortNotChecked || got.Why != "the run was stopped before this port was reached" {
+			t.Errorf("a:%d = %+v", port, got)
+		}
+	}
+}
+
+func TestARunThatFinishesIsNotAnErrorEvenIfTheContextEndedDuringTheLastAsk(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p := &fakeProber{banner: func(context.Context, string, int) (*transport.Banner, error) {
+		cancel()
+		return &transport.Banner{Addr: docAddr, Data: []byte("x")}, nil
+	}}
+	res, err := DetectServices(ctx, p, liveHosts("a.example.com"), serviceCfg(22))
+	if err != nil || res.Count(PortOpen) != 1 || res.Count(PortNotChecked) != 0 {
+		t.Fatalf("err = %v result = %+v: every port was read", err, res)
+	}
+}
+
+func TestTheWordsOfAnEndedNameAreBoundedWhateverTheErrorSaid(t *testing.T) {
+	long := strings.Repeat("x", 5000) + "\x1b[31m\r\nsecond line"
+	p := &fakeProber{banner: func(context.Context, string, int) (*transport.Banner, error) {
+		return nil, fmt.Errorf("%w: %s", transport.ErrInvalidRequest, long)
+	}}
+	res := detect(t, p, liveHosts("a.example.com"), serviceCfg(22, 80, 443))
+	for _, pr := range hostOf(t, res, "a.example.com").Ports {
+		if len([]rune(pr.Why)) > maxWhy+1 || strings.ContainsAny(pr.Why, "\x1b\r\n") {
+			t.Errorf("port %d: %d characters %q", pr.Port, len([]rune(pr.Why)), pr.Why[:min(len(pr.Why), 80)])
+		}
+	}
+	if got := portOf(t, hostOf(t, res, "a.example.com"), 80); got.State != PortNotChecked || !strings.Contains(got.Why, "ended at port 22") {
+		t.Errorf("a:80 = %+v", got)
+	}
+}
