@@ -10,9 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 
-	"github.com/comasz/tessera/internal/authz"
 	"github.com/comasz/tessera/internal/settings"
 	"github.com/comasz/tessera/internal/transport"
 )
@@ -77,7 +75,6 @@ func (c Config) validate() error {
 const (
 	whyNotReached = "the run ended before this name was reached"
 	whyStopped    = "the run was stopped while this name was being checked"
-	maxWhy        = 300
 )
 
 // CheckLiveness asks, for each name in the plan, whether it exists and answers.
@@ -129,24 +126,9 @@ func CheckLiveness(ctx context.Context, p Prober, plan Plan, cfg Config) (Result
 		c.now = time.Now
 	}
 
-	var (
-		next atomic.Int64
-		wg   sync.WaitGroup
-	)
-	for range min(cfg.Concurrency, len(targets)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				i := int(next.Add(1)) - 1
-				if i >= len(targets) || c.stopped.Load() {
-					return
-				}
-				res.Hosts[i] = c.check(ctx, targets[i])
-			}
-		}()
-	}
-	wg.Wait()
+	forEach(len(targets), cfg.Concurrency, c.stopped.Load, func(i int) {
+		res.Hosts[i] = c.check(ctx, targets[i])
+	})
 	res.Lookups, res.Contacts = int(c.lookups.Load()), int(c.contacts.Load())
 
 	if res.Count(StateNotChecked) == 0 {
@@ -300,14 +282,6 @@ func (c *checker) look(ctx context.Context, t Target) Host {
 	return h
 }
 
-// endsName reports whether err settles the name for every port: the transport
-// refused it, the rate limit held it back, the transport will not build the
-// request, or the name does not exist. Trying the next port would be asking again.
-func endsName(err error) bool {
-	return errors.Is(err, transport.ErrRefused) || errors.Is(err, transport.ErrRateLimited) ||
-		errors.Is(err, transport.ErrInvalidRequest) || errors.Is(err, transport.ErrNoSuchHost)
-}
-
 // fail turns an error that ended a name's check into the state and the words
 // for it. A refusal that is not about this name alone stops the whole run.
 func (c *checker) fail(ctx context.Context, h Host, what string, err error) Host {
@@ -327,16 +301,6 @@ func (c *checker) fail(ctx context.Context, h Host, what string, err error) Host
 	return h
 }
 
-// aboutOneName reports whether a refusal concerns only the name it was for: the
-// warrant does not cover it, or it points at an address the warrant does not
-// permit. Any other refusal (the warrant is not active, it is unknown, the tier
-// or an approval does not fit, the audit record could not be written) applies to
-// every name, and a reason this package does not know is treated that way too, so
-// the run stops rather than ask the engine again and again.
-func aboutOneName(err error) bool {
-	return errors.Is(err, authz.ErrOutOfScope) || errors.Is(err, authz.ErrAddressNotPermitted)
-}
-
 func noAnswer(ports []int, last error) string {
 	list := make([]string, len(ports))
 	for i, p := range ports {
@@ -347,21 +311,4 @@ func noAnswer(ports []int, last error) string {
 		why += " (the last attempt: " + last.Error() + ")"
 	}
 	return plain(why)
-}
-
-// plain makes text safe to show an operator and to keep in a record: valid
-// text, one line, no control or invisible characters, bounded in length.
-func plain(s string) string {
-	s = strings.ToValidUTF8(s, "?")
-	s = strings.Map(func(r rune) rune {
-		if unicode.IsPrint(r) {
-			return r
-		}
-		return ' '
-	}, s)
-	s = strings.Join(strings.Fields(s), " ")
-	if r := []rune(s); len(r) > maxWhy {
-		s = string(r[:maxWhy]) + "…"
-	}
-	return s
 }
