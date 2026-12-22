@@ -38,8 +38,9 @@ func (s Source) Known() bool {
 type Status string
 
 // StatusUnverified is the only status a passive source can produce. Only an
-// active-safe check, run under a warrant that covers the name, may move a
-// candidate past it, and that happens outside this package.
+// active-safe check, run under a warrant that covers the name, can find out more,
+// and what it finds is kept outside this package as a fact about the name (see
+// enum.Host). A candidate is never changed by it and stays unverified.
 const StatusUnverified Status = "unverified"
 
 // Candidate is a name a public source says exists. It is a lead, not a fact.
