@@ -58,7 +58,8 @@ type Settings struct {
 	// Discovery bounds what the passive collectors keep from a public source.
 	Discovery DiscoverySettings `json:"discovery"`
 	// Enum bounds an active-safe enumeration run: how many names it looks at, how
-	// many at once, and which ports tell it that a name is live.
+	// many at once, which ports tell it that a name is live and which ports it
+	// reads services on.
 	Enum EnumSettings `json:"enum"`
 	// Checks holds check defaults and thresholds.
 	Checks CheckSettings `json:"checks"`
@@ -198,12 +199,14 @@ func KnownSources() []string {
 // limits still apply on top, and every contact is still decided and recorded by
 // the authorization engine.
 type EnumSettings struct {
-	// MaxHosts caps how many names one liveness run looks at (default 200,
-	// between 1 and 5000). The warrant's own host names come first, then the names
-	// a passive source found, in name order; names past the cap are left unchecked
-	// and counted. Every name costs one lookup and at most one connection attempt
-	// for each of LivenessPorts, so the cap bounds what one run does to the
-	// network.
+	// MaxHosts caps how many names one run looks at (default 200, between 1 and
+	// 5000). In a liveness run the warrant's own host names come first, then the
+	// names a passive source found, in name order; names past the cap are left
+	// unchecked and counted. A service run takes the names found live, in the same
+	// order, up to the same cap. Every name costs one lookup and at most one
+	// connection attempt for each of LivenessPorts in a liveness run, and in a
+	// service run at most two for each of ServicePorts, so the cap bounds what one
+	// run does to the network.
 	MaxHosts int `json:"max_hosts"`
 	// Concurrency is how many names are checked at the same time (default 4,
 	// between 1 and 32). A silent server holds its slot until tcp.banner_timeout
@@ -217,6 +220,23 @@ type EnumSettings struct {
 	// so a liveness check cannot become a port sweep. An empty list turns the
 	// liveness check off, which is what to do after emptying checks.ports.
 	LivenessPorts []int `json:"liveness_ports"`
+	// ServicePorts are the ports a service run reads on each name found live,
+	// in this order (default the common ports: 21, 22, 25, 80, 443, 465, 587, 993,
+	// 995, 8080 and 8443). On each port the run connects and listens; a server
+	// that stays silent is then asked for a TLS handshake. At most sixteen, each
+	// one of checks.ports and none listed twice, so a service run cannot become a
+	// port sweep. An empty list turns service detection off, which is what to do
+	// after emptying checks.ports.
+	ServicePorts []int `json:"service_ports"`
+	// MaxBannerChars caps how much of what a server said first is kept, as text
+	// (default 200, between 16 and 1024). The first line is kept, with every byte
+	// that is not printable ASCII replaced; the rest of what the server sent is
+	// dropped. The read itself is bounded by tcp.max_banner_bytes.
+	MaxBannerChars int `json:"max_banner_chars"`
+	// MaxCertNames caps how many of the names a certificate lists are kept for a
+	// service (default 16, between 1 and 100). The count of all of them is kept
+	// too, so a cut shows.
+	MaxCertNames int `json:"max_cert_names"`
 }
 
 // CheckSettings are check defaults and thresholds.
@@ -267,9 +287,12 @@ func Default() Settings {
 			MaxCandidates: 5000,
 		},
 		Enum: EnumSettings{
-			MaxHosts:      200,
-			Concurrency:   4,
-			LivenessPorts: []int{443, 80},
+			MaxHosts:       200,
+			Concurrency:    4,
+			LivenessPorts:  []int{443, 80},
+			ServicePorts:   []int{21, 22, 25, 80, 443, 465, 587, 993, 995, 8080, 8443},
+			MaxBannerChars: 200,
+			MaxCertNames:   16,
 		},
 		Checks: CheckSettings{
 			DefaultTier:        authz.TierPassive.String(),
@@ -478,6 +501,13 @@ const (
 	maxEnumConc  = 32
 	// MaxLivenessPorts is the most ports a liveness run may try on one name.
 	MaxLivenessPorts = 4
+	// MaxServicePorts is the most ports a service run may read on one name.
+	MaxServicePorts = 16
+
+	minBannerChars = 16
+	maxBannerChars = 1024
+	minCertNames   = 1
+	maxCertNames   = 100
 )
 
 // validate checks the enumeration settings against the ports the operator
@@ -501,6 +531,25 @@ func (e EnumSettings) validate(allowed []int) error {
 		if !slices.Contains(allowed, p) {
 			return fmt.Errorf("enum.liveness_ports: port %d is not in checks.ports, which lists the ports a probe may connect to", p)
 		}
+	}
+	// The same holds for the service ports: a list, in the order the operator
+	// wrote, of ports that probing was already allowed to use, and empty means off.
+	if n := len(e.ServicePorts); n > MaxServicePorts {
+		return fmt.Errorf("enum.service_ports must list at most %d ports", MaxServicePorts)
+	}
+	if err := checkPorts("enum.service_ports", e.ServicePorts); err != nil {
+		return err
+	}
+	for _, p := range e.ServicePorts {
+		if !slices.Contains(allowed, p) {
+			return fmt.Errorf("enum.service_ports: port %d is not in checks.ports, which lists the ports a probe may connect to", p)
+		}
+	}
+	if e.MaxBannerChars < minBannerChars || e.MaxBannerChars > maxBannerChars {
+		return fmt.Errorf("enum.max_banner_chars must be between %d and %d", minBannerChars, maxBannerChars)
+	}
+	if e.MaxCertNames < minCertNames || e.MaxCertNames > maxCertNames {
+		return fmt.Errorf("enum.max_cert_names must be between %d and %d", minCertNames, maxCertNames)
 	}
 	return nil
 }
