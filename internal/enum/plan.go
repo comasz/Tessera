@@ -101,6 +101,16 @@ func NewPlan(scope Scope, candidates []discovery.Candidate) Plan {
 	return plan
 }
 
+// cleanTarget is a target as a run takes it: the origin is one of the two this
+// package knows (anything else was not the warrant's own, so it is a discovered
+// name), and only sources that are known are kept.
+func cleanTarget(name string, origin Origin, srcs []discovery.Source) Target {
+	if origin != OriginWarrant {
+		origin = OriginDiscovered
+	}
+	return Target{Name: name, Origin: origin, Sources: knownOnly(srcs)}
+}
+
 // sourcesOf lists the known sources that named a candidate, sorted, without
 // repeats. Text that claims another source is not believed.
 func sourcesOf(c discovery.Candidate) []discovery.Source {

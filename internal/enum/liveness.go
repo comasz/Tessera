@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -176,11 +175,7 @@ func selectTargets(in []Target, limit int) (out []Target, cut, invalid int) {
 			continue
 		}
 		seen[key] = struct{}{}
-		origin := t.Origin
-		if origin != OriginWarrant {
-			origin = OriginDiscovered
-		}
-		out = append(out, Target{Name: key, Origin: origin, Sources: knownOnly(t.Sources)})
+		out = append(out, cleanTarget(key, t.Origin, t.Sources))
 	}
 	return out, cut, invalid
 }
@@ -193,27 +188,7 @@ type checker struct {
 
 	lookups, contacts atomic.Int64
 
-	stopped  atomic.Bool
-	stopOnce sync.Once
-	stopErr  error // set once, before stopped is
-}
-
-// stop ends the run: no name that has not been started is started. The first
-// cause is kept.
-func (c *checker) stop(err error) {
-	c.stopOnce.Do(func() {
-		c.stopErr = err
-		c.stopped.Store(true)
-	})
-}
-
-// cause is the error that stopped the run, or nil. It is only read after every
-// worker has finished.
-func (c *checker) cause() error {
-	if !c.stopped.Load() {
-		return nil
-	}
-	return c.stopErr
+	stopper
 }
 
 // lookup is the one place a name is looked up.
