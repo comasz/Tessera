@@ -1,8 +1,16 @@
 package transport
 
 import (
+	"context"
+	"errors"
+	"net"
 	"net/http"
+	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/comasz/tessera/internal/authz"
 	"github.com/comasz/tessera/internal/settings"
@@ -101,3 +109,180 @@ func (f *SourceFixture) Lookups() []string { return f.se.resolver.Calls() }
 
 // Records returns the audit records written so far, after checking the chain.
 func (f *SourceFixture) Records() []authz.Record { return f.se.records() }
+
+// ProbeFixture lets a test in another package drive a real layer, engine and
+// audit log against names that resolve to documentation addresses, behind which
+// stand local servers. It only exists in test builds. A connection the layer
+// makes to a documentation address is sent to the local server routed for that
+// address and port, and refused as a closed port when none is.
+type ProbeFixture struct {
+	e *env
+
+	mu        sync.Mutex
+	routes    map[string]string // "192.0.2.10:443" -> a local listener's address
+	dialed    []string
+	servers   map[string]*fixtureServer
+	afterDial func(address string)
+}
+
+// fixtureServer is a local server standing behind one address and port.
+type fixtureServer struct {
+	accepted atomic.Int64
+	received atomic.Int64
+}
+
+// ProbeOptions changes what NewProbeFixture builds.
+type ProbeOptions struct {
+	// BannerTimeout is how long a banner read waits for a silent server. The
+	// default is short, so a silent server ends a test quickly.
+	BannerTimeout time.Duration
+}
+
+// NewProbeFixture builds a layer under a warrant at the active-safe tier for
+// scope, in which each name in dns resolves to the address it maps to.
+func NewProbeFixture(t testing.TB, scope []string, dns map[string]string, o ProbeOptions) *ProbeFixture {
+	t.Helper()
+	timeout := o.BannerTimeout
+	if timeout == 0 {
+		timeout = 100 * time.Millisecond
+	}
+	f := &ProbeFixture{routes: map[string]string{}, servers: map[string]*fixtureServer{}}
+	f.e = newEnv(t, scope, authz.TierActiveSafe, withDNS(dns), withBanner(4096, timeout))
+	f.e.layer.dial = func(ctx context.Context, _ *net.Dialer, address string) (net.Conn, error) {
+		f.mu.Lock()
+		f.dialed = append(f.dialed, address)
+		local, ok := f.routes[address]
+		after := f.afterDial
+		f.mu.Unlock()
+		if !ok {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+		}
+		var d net.Dialer
+		conn, err := d.DialContext(ctx, "tcp", local)
+		if after != nil {
+			after(address)
+		}
+		return conn, err
+	}
+	return f
+}
+
+// Serve starts a local server behind address ("192.0.2.10:443"). It sends the
+// banner text when a client connects, or nothing when the text is empty, and
+// counts the connections it accepts and the bytes clients send it.
+func (f *ProbeFixture) Serve(address, banner string) {
+	f.e.t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(f.e.t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		f.e.t.Fatal(err)
+	}
+	srv := &fixtureServer{}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			srv.accepted.Add(1)
+			go func() {
+				defer func() { _ = c.Close() }()
+				_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+				if banner != "" {
+					_, _ = c.Write([]byte(banner))
+				}
+				buf := make([]byte, 512)
+				for {
+					n, err := c.Read(buf)
+					srv.received.Add(int64(n))
+					if err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	f.e.t.Cleanup(func() { _ = ln.Close() })
+	f.mu.Lock()
+	f.routes[address] = ln.Addr().String()
+	f.servers[address] = srv
+	f.mu.Unlock()
+}
+
+// Prober returns a prober for a check at the active-safe tier under warrant w-1.
+func (f *ProbeFixture) Prober() *Prober { return f.e.prober(authz.TierActiveSafe) }
+
+// Settings are the settings the layer was built from.
+func (f *ProbeFixture) Settings() settings.Settings { return settings.Default() }
+
+// Accepted is how many connections the server behind address has accepted.
+func (f *ProbeFixture) Accepted(address string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s := f.servers[address]; s != nil {
+		return int(s.accepted.Load())
+	}
+	return 0
+}
+
+// Received is how many bytes clients have sent to the server behind address.
+func (f *ProbeFixture) Received(address string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s := f.servers[address]; s != nil {
+		return int(s.received.Load())
+	}
+	return 0
+}
+
+// Dials lists the addresses the layer tried to connect to, in order.
+func (f *ProbeFixture) Dials() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.dialed...)
+}
+
+// Lookups lists the names the layer asked the resolver about.
+func (f *ProbeFixture) Lookups() []string { return f.e.resolver.Calls() }
+
+// Records returns the audit records written so far, after checking the chain.
+func (f *ProbeFixture) Records() []authz.Record { return f.e.records() }
+
+// Answer sets what a name resolves to from now on: a space-separated list of
+// addresses, or none for a name that does not exist.
+func (f *ProbeFixture) Answer(host, addrs string) {
+	f.e.resolver.mu.Lock()
+	defer f.e.resolver.mu.Unlock()
+	delete(f.e.resolver.answers, host)
+	for _, a := range strings.Fields(addrs) {
+		f.e.resolver.answers[host] = append(f.e.resolver.answers[host], netip.MustParseAddr(a))
+	}
+}
+
+// AnswerBy makes the resolver answer every later lookup of host by asking next
+// with the number of lookups of any name made so far.
+func (f *ProbeFixture) AnswerBy(next func(host string, n int) string) {
+	f.e.resolver.mu.Lock()
+	defer f.e.resolver.mu.Unlock()
+	f.e.resolver.fn = func(host string, n int) ([]netip.Addr, error) {
+		var out []netip.Addr
+		for _, a := range strings.Fields(next(host, n)) {
+			out = append(out, netip.MustParseAddr(a))
+		}
+		return out, nil
+	}
+}
+
+// Revoke ends warrant w-1 now.
+func (f *ProbeFixture) Revoke() {
+	f.e.t.Helper()
+	if err := f.e.store.Revoke("w-1", testNow.Add(-time.Minute)); err != nil {
+		f.e.t.Fatal(err)
+	}
+}
+
+// OnDial runs fn after each connection the layer makes, before the layer goes on.
+func (f *ProbeFixture) OnDial(fn func(address string)) {
+	f.mu.Lock()
+	f.afterDial = fn
+	f.mu.Unlock()
+}
