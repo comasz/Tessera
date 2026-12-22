@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/logo.png" alt="Tessera logo: a mosaic medallion with a T" width="180">
+</p>
+
 # Tessera
 
 An authorization-first security assessment platform for your own infrastructure. Tessera maps your external attack surface, checks the security posture of what it finds, and shows the results on one dashboard. It never touches an asset you have not recorded authorization for, and it never exploits.
