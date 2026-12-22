@@ -843,6 +843,22 @@ func (e *env) listenTLS(trust bool, edit func(*tls.Config)) *tlsServer {
 	return s
 }
 
+func TestAHandshakeNamesWhatWasNegotiatedFromTheNumbers(t *testing.T) {
+	h := &Handshake{Version: tls.VersionTLS13, CipherSuite: tls.TLS_AES_128_GCM_SHA256}
+	if h.VersionName() != "TLS 1.3" || h.CipherSuiteName() != "TLS_AES_128_GCM_SHA256" {
+		t.Errorf("names = %q, %q", h.VersionName(), h.CipherSuiteName())
+	}
+	h = &Handshake{Version: tls.VersionTLS12, CipherSuite: tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}
+	if h.VersionName() != "TLS 1.2" || h.CipherSuiteName() != "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" {
+		t.Errorf("names = %q, %q", h.VersionName(), h.CipherSuiteName())
+	}
+	// A number nobody assigned is written as a number, never as text from elsewhere.
+	h = &Handshake{Version: 0x1234, CipherSuite: 0xBEEF}
+	if h.VersionName() != "0x1234" || h.CipherSuiteName() != "0xBEEF" {
+		t.Errorf("unknown values = %q, %q", h.VersionName(), h.CipherSuiteName())
+	}
+}
+
 func TestHandshakeReadsTheCertificateAndWhatWasNegotiated(t *testing.T) {
 	e := newEnv(t, loopbackScope, authz.TierActiveSafe)
 	srv := e.listenTLS(true, nil)
