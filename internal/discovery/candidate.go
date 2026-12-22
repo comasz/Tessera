@@ -23,6 +23,17 @@ const (
 	SourcePublicRecords Source = "public-records"
 )
 
+// Known reports whether s is one of the sources above. Text that claims some
+// other source is not believed: it is left out where candidates are merged and
+// where they are handed to the enumeration step.
+func (s Source) Known() bool {
+	switch s {
+	case SourceCT, SourcePassiveDNS, SourcePublicRecords:
+		return true
+	}
+	return false
+}
+
 // Status says how far a candidate has been confirmed.
 type Status string
 

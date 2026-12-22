@@ -299,3 +299,16 @@ func FuzzMerge(f *testing.F) {
 		}
 	})
 }
+
+func TestOnlyTheThreeSourcesAreKnown(t *testing.T) {
+	for _, s := range []Source{SourceCT, SourcePassiveDNS, SourcePublicRecords} {
+		if !s.Known() {
+			t.Errorf("%q should be known", s)
+		}
+	}
+	for _, s := range []Source{"", "dns", "Certificate-Transparency", "certificate-transparency ", "public-records\n", "an invented source"} {
+		if s.Known() {
+			t.Errorf("%q should not be known", s)
+		}
+	}
+}
