@@ -2,9 +2,11 @@ package settings
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -599,7 +601,7 @@ func TestALivenessPortMustBeOneAProbeMayUse(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	// Both together are fine.
-	if _, err := Parse(strings.NewReader(`{"checks":{"ports":[443]},"enum":{"liveness_ports":[443]}}`)); err != nil {
+	if _, err := Parse(strings.NewReader(`{"checks":{"ports":[443]},"enum":{"liveness_ports":[443],"service_ports":[443]}}`)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -631,11 +633,122 @@ func TestAnEmptyLivenessListTurnsTheCheckOffSoProbingCanBeSwitchedOff(t *testing
 	if err == nil || !strings.Contains(err.Error(), "enum.liveness_ports") {
 		t.Fatalf("a liveness port with nothing to probe was accepted: %v", err)
 	}
-	s, err := Parse(strings.NewReader(`{"checks":{"ports":[],"exposed_ports":[]},"enum":{"liveness_ports":[]}}`))
+	s, err := Parse(strings.NewReader(`{"checks":{"ports":[],"exposed_ports":[]},"enum":{"liveness_ports":[],"service_ports":[]}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Enum.LivenessPorts) != 0 || len(s.Checks.Ports) != 0 {
+	if len(s.Enum.LivenessPorts) != 0 || len(s.Enum.ServicePorts) != 0 || len(s.Checks.Ports) != 0 {
 		t.Fatalf("settings = %+v", s)
+	}
+	// The service list has to be emptied too: it does not fall back to anything.
+	_, err = Parse(strings.NewReader(`{"checks":{"ports":[],"exposed_ports":[]},"enum":{"liveness_ports":[]}}`))
+	if err == nil || !strings.Contains(err.Error(), "enum.service_ports") {
+		t.Fatalf("a service port with nothing to probe was accepted: %v", err)
+	}
+}
+
+func TestServiceSettingsDefaultsAndOverrides(t *testing.T) {
+	d := Default().Enum
+	if fmt.Sprint(d.ServicePorts) != "[21 22 25 80 443 465 587 993 995 8080 8443]" || d.MaxBannerChars != 200 || d.MaxCertNames != 16 {
+		t.Fatalf("documented default changed: %+v", d)
+	}
+	// Every default service port is one the default probe list allows.
+	for _, p := range d.ServicePorts {
+		if !slices.Contains(Default().Checks.Ports, p) {
+			t.Errorf("default service port %d is not in the default checks.ports", p)
+		}
+	}
+	s, err := Parse(strings.NewReader(`{"enum":{"service_ports":[8443,22],"max_banner_chars":64}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(s.Enum.ServicePorts) != "[8443 22]" || s.Enum.MaxBannerChars != 64 || s.Enum.MaxCertNames != 16 {
+		t.Fatalf("override = %+v: a list replaces the default, in the order written, and other fields keep theirs", s.Enum)
+	}
+}
+
+func TestServiceSettingsBoundsAreEnforcedAndNameTheSetting(t *testing.T) {
+	for _, in := range []string{
+		`{"enum":{"service_ports":[]}}`,
+		`{"enum":{"service_ports":null}}`,
+		`{"enum":{"service_ports":[443]}}`,
+		`{"enum":{"max_banner_chars":16}}`,
+		`{"enum":{"max_banner_chars":1024}}`,
+		`{"enum":{"max_cert_names":1}}`,
+		`{"enum":{"max_cert_names":100}}`,
+	} {
+		if _, err := Parse(strings.NewReader(in)); err != nil {
+			t.Errorf("%s: %v", in, err)
+		}
+	}
+	for in, setting := range map[string]string{
+		`{"enum":{"service_ports":[80,80]}}`:                                 "enum.service_ports",
+		`{"enum":{"service_ports":[0]}}`:                                     "enum.service_ports",
+		`{"enum":{"service_ports":[65536]}}`:                                 "enum.service_ports",
+		`{"enum":{"service_ports":[3306]}}`:                                  "enum.service_ports", // an exposed-service port, not a checks port
+		`{"enum":{"service_ports":[443,9999]}}`:                              "9999",
+		`{"enum":{"max_banner_chars":15}}`:                                   "enum.max_banner_chars",
+		`{"enum":{"max_banner_chars":1025}}`:                                 "enum.max_banner_chars",
+		`{"enum":{"max_banner_chars":0}}`:                                    "enum.max_banner_chars",
+		`{"enum":{"max_banner_chars":-1}}`:                                   "enum.max_banner_chars",
+		`{"enum":{"max_cert_names":0}}`:                                      "enum.max_cert_names",
+		`{"enum":{"max_cert_names":101}}`:                                    "enum.max_cert_names",
+		`{"enum":{"max_cert_names":-3}}`:                                     "enum.max_cert_names",
+		`{"checks":{"ports":[443]}}`:                                         "port 80", // the liveness list is judged first
+		`{"checks":{"ports":[80,443,8443]},"enum":{"liveness_ports":[443]}}`: "enum.service_ports",
+	} {
+		_, err := Parse(strings.NewReader(in))
+		if err == nil || !strings.Contains(err.Error(), setting) {
+			t.Errorf("%s: got %v, want a refusal that names %s", in, err, setting)
+		}
+	}
+	// Not numbers, or not settings: refused as a file.
+	for _, in := range []string{
+		`{"enum":{"service_ports":["443"]}}`,
+		`{"enum":{"max_banner_chars":"200"}}`,
+		`{"enum":{"max_cert_names":1.5}}`,
+		`{"enum":{"service_port":[443]}}`,
+	} {
+		if _, err := Parse(strings.NewReader(in)); err == nil {
+			t.Errorf("%s was accepted", in)
+		}
+	}
+}
+
+func TestMoreThanSixteenServicePortsIsRefusedWhateverChecksPortsHolds(t *testing.T) {
+	ports := make([]int, 0, MaxServicePorts+1)
+	for p := 1000; len(ports) < MaxServicePorts+1; p++ {
+		ports = append(ports, p)
+	}
+	s := Default()
+	s.Checks.Ports = ports // every one of them is a probe port
+	s.Enum.LivenessPorts = ports[:2]
+	s.Enum.ServicePorts = ports
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "enum.service_ports") || !strings.Contains(err.Error(), "16") {
+		t.Fatalf("got %v", err)
+	}
+	s.Enum.ServicePorts = ports[:MaxServicePorts]
+	if err := s.Validate(); err != nil {
+		t.Fatalf("exactly the limit was refused: %v", err)
+	}
+	if MaxServicePorts != 16 {
+		t.Errorf("MaxServicePorts = %d: the documented limit is sixteen", MaxServicePorts)
+	}
+}
+
+func TestServiceSettingsBuiltInCodeCannotSkipTheChecks(t *testing.T) {
+	for name, edit := range map[string]func(*Settings){
+		"a port not allowed":   func(s *Settings) { s.Enum.ServicePorts = []int{31337} },
+		"a port twice":         func(s *Settings) { s.Enum.ServicePorts = []int{80, 80} },
+		"no room for a banner": func(s *Settings) { s.Enum.MaxBannerChars = 0 },
+		"a banner without end": func(s *Settings) { s.Enum.MaxBannerChars = 1 << 20 },
+		"no certificate names": func(s *Settings) { s.Enum.MaxCertNames = 0 },
+		"unbounded cert names": func(s *Settings) { s.Enum.MaxCertNames = 1 << 20 },
+	} {
+		s := Default()
+		edit(&s)
+		if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "enum.") {
+			t.Errorf("%s: got %v", name, err)
+		}
 	}
 }

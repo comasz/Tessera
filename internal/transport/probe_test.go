@@ -534,6 +534,7 @@ func TestTheProbePortsAreTheSettingsPortLists(t *testing.T) {
 	s.Checks.Ports = []int{22, 443}
 	s.Checks.ExposedPorts = []int{3306, 443}
 	s.Enum.LivenessPorts = []int{443} // 80 is no longer one of the ports
+	s.Enum.ServicePorts = []int{22, 443}
 	e := newEnv(t, loopbackScope, authz.TierActiveSafe)
 	l, err := New(Config{Engine: e.engine, Settings: s})
 	if err != nil {
@@ -555,6 +556,7 @@ func TestTheProbePortsAreTheSettingsPortLists(t *testing.T) {
 	// With no lists at all there is nothing a probe may connect to.
 	s.Checks.Ports, s.Checks.ExposedPorts = nil, nil
 	s.Enum.LivenessPorts = nil // and with it, nothing to check for liveness either
+	s.Enum.ServicePorts = nil  // or for its services
 	l, err = New(Config{Engine: e.engine, Settings: s})
 	if err != nil {
 		t.Fatal(err)
@@ -839,6 +841,22 @@ func (e *env) listenTLS(trust bool, edit func(*tls.Config)) *tlsServer {
 		rs.drain(tc)
 	})
 	return s
+}
+
+func TestAHandshakeNamesWhatWasNegotiatedFromTheNumbers(t *testing.T) {
+	h := &Handshake{Version: tls.VersionTLS13, CipherSuite: tls.TLS_AES_128_GCM_SHA256}
+	if h.VersionName() != "TLS 1.3" || h.CipherSuiteName() != "TLS_AES_128_GCM_SHA256" {
+		t.Errorf("names = %q, %q", h.VersionName(), h.CipherSuiteName())
+	}
+	h = &Handshake{Version: tls.VersionTLS12, CipherSuite: tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}
+	if h.VersionName() != "TLS 1.2" || h.CipherSuiteName() != "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" {
+		t.Errorf("names = %q, %q", h.VersionName(), h.CipherSuiteName())
+	}
+	// A number nobody assigned is written as a number, never as text from elsewhere.
+	h = &Handshake{Version: 0x1234, CipherSuite: 0xBEEF}
+	if h.VersionName() != "0x1234" || h.CipherSuiteName() != "0xBEEF" {
+		t.Errorf("unknown values = %q, %q", h.VersionName(), h.CipherSuiteName())
+	}
 }
 
 func TestHandshakeReadsTheCertificateAndWhatWasNegotiated(t *testing.T) {

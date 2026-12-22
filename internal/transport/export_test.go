@@ -2,9 +2,11 @@ package transport
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"sync"
@@ -129,6 +131,9 @@ type ProbeFixture struct {
 type fixtureServer struct {
 	accepted atomic.Int64
 	received atomic.Int64
+	// application counts the bytes a client sent after a TLS handshake, which a
+	// plain server never has.
+	application atomic.Int64
 }
 
 // ProbeOptions changes what NewProbeFixture builds.
@@ -172,6 +177,20 @@ func NewProbeFixture(t testing.TB, scope []string, dns map[string]string, o Prob
 // counts the connections it accepts and the bytes clients send it.
 func (f *ProbeFixture) Serve(address, banner string) {
 	f.e.t.Helper()
+	f.serve(address, banner, "")
+}
+
+// ServeReplying starts a local server behind address that says nothing until a
+// client does, like a web server on a plain port. When the first bytes arrive it
+// answers with a short error line and closes the connection, as a server does to
+// a client that spoke TLS to it. It counts connections and bytes as Serve does.
+func (f *ProbeFixture) ServeReplying(address string) {
+	f.e.t.Helper()
+	f.serve(address, "", "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+}
+
+func (f *ProbeFixture) serve(address, banner, reply string) {
+	f.e.t.Helper()
 	ln, err := (&net.ListenConfig{}).Listen(f.e.t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		f.e.t.Fatal(err)
@@ -194,6 +213,10 @@ func (f *ProbeFixture) Serve(address, banner string) {
 				for {
 					n, err := c.Read(buf)
 					srv.received.Add(int64(n))
+					if n > 0 && reply != "" {
+						_, _ = c.Write([]byte(reply))
+						return
+					}
 					if err != nil {
 						return
 					}
@@ -206,6 +229,82 @@ func (f *ProbeFixture) Serve(address, banner string) {
 	f.routes[address] = ln.Addr().String()
 	f.servers[address] = srv
 	f.mu.Unlock()
+}
+
+// ServeTLS starts a local TLS server behind address ("192.0.2.10:443"). It says
+// nothing until a client hello arrives, completes the handshake with the one
+// certificate every test server here shares (which covers example.com and its
+// subdomains), and then reads what the client sends. It counts the connections
+// it accepts, the bytes clients send in all (see Received) and the bytes they
+// send after the handshake (see Application). With trust, the layer's roots
+// include that certificate, so a handshake verifies; without, it does not.
+func (f *ProbeFixture) ServeTLS(address string, trust bool) {
+	f.e.t.Helper()
+	ts := httptest.NewTLSServer(http.NotFoundHandler())
+	cert, leaf := ts.TLS.Certificates[0], ts.Certificate()
+	ts.Close()
+	if trust {
+		f.e.roots.AddCert(leaf)
+	}
+	cfg := &tls.Config{Certificates: []tls.Certificate{cert}}
+	ln, err := (&net.ListenConfig{}).Listen(f.e.t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		f.e.t.Fatal(err)
+	}
+	srv := &fixtureServer{}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			srv.accepted.Add(1)
+			go func() {
+				defer func() { _ = c.Close() }()
+				_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+				tc := tls.Server(&countingConn{Conn: c, n: &srv.received}, cfg)
+				if err := tc.HandshakeContext(f.e.t.Context()); err != nil {
+					return
+				}
+				buf := make([]byte, 512)
+				for {
+					n, err := tc.Read(buf)
+					srv.application.Add(int64(n))
+					if err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	f.e.t.Cleanup(func() { _ = ln.Close() })
+	f.mu.Lock()
+	f.routes[address] = ln.Addr().String()
+	f.servers[address] = srv
+	f.mu.Unlock()
+}
+
+// countingConn counts the bytes read from a connection.
+type countingConn struct {
+	net.Conn
+	n *atomic.Int64
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+// Application is how many bytes clients have sent, after a TLS handshake, to
+// the TLS server behind address.
+func (f *ProbeFixture) Application(address string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s := f.servers[address]; s != nil {
+		return int(s.application.Load())
+	}
+	return 0
 }
 
 // Prober returns a prober for a check at the active-safe tier under warrant w-1.

@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"sort"
@@ -91,7 +92,7 @@ func used(t *testing.T, qualifier string) []string {
 func TestOfTheTransportOnlyTheProberAndItsAnswersAreUsed(t *testing.T) {
 	// No Layer, no Check, no Client, no Sources: the package cannot build a
 	// prober, choose a tier or an approval, or make a request of its own.
-	want := "Banner,ErrInvalidRequest,ErrNoSuchHost,ErrRateLimited,ErrRefused,Prober,Resolution"
+	want := "Banner,ErrInvalidRequest,ErrNoSuchHost,ErrRateLimited,ErrRefused,Handshake,HandshakeOptions,Prober,Resolution"
 	if got := strings.Join(used(t, "transport"), ","); got != want {
 		t.Errorf("uses transport.{%s}, want transport.{%s}", got, want)
 	}
@@ -114,30 +115,43 @@ func TestOfTimeOnlyTheClockIsUsed(t *testing.T) {
 	}
 }
 
-func TestTheProberInterfaceHoldsTwoMethodsAndNoMore(t *testing.T) {
+func interfaceMethods(t *testing.T, typeName string) string {
+	t.Helper()
 	var methods []string
+	found := false
 	for _, f := range parseSource(t) {
 		ast.Inspect(f, func(n ast.Node) bool {
 			ts, ok := n.(*ast.TypeSpec)
-			if !ok || ts.Name.Name != "Prober" {
+			if !ok || ts.Name.Name != typeName {
 				return true
 			}
+			found = true
 			it, ok := ts.Type.(*ast.InterfaceType)
 			if !ok {
-				t.Fatal("Prober is not an interface")
+				t.Fatalf("%s is not an interface", typeName)
 			}
 			for _, m := range it.Methods.List {
 				if len(m.Names) != 1 {
-					t.Fatalf("Prober embeds or lists something unexpected: %+v", m)
+					t.Fatalf("%s embeds or lists something unexpected: %+v", typeName, m)
 				}
 				methods = append(methods, m.Names[0].Name)
 			}
 			return true
 		})
 	}
+	if !found {
+		t.Fatalf("no type %s", typeName)
+	}
 	sort.Strings(methods)
-	if got := strings.Join(methods, ","); got != "Banner,Resolve" {
+	return strings.Join(methods, ",")
+}
+
+func TestTheProberInterfacesHoldTwoMethodsEachAndNothingThatSends(t *testing.T) {
+	if got := interfaceMethods(t, "Prober"); got != "Banner,Resolve" {
 		t.Errorf("Prober has methods %s: a way to look a name up and a way to listen at a port, and nothing that sends", got)
+	}
+	if got := interfaceMethods(t, "ServiceProber"); got != "Banner,Handshake" {
+		t.Errorf("ServiceProber has methods %s: a way to listen at a port and a way to shake hands, and no lookup", got)
 	}
 }
 
@@ -190,10 +204,19 @@ func callsTo(t *testing.T, method string) []site {
 }
 
 func TestEachKindOfAskIsMadeInOnePlace(t *testing.T) {
-	for method, fn := range map[string]string{"Resolve": "lookup", "Banner": "contact"} {
+	// A lookup in the liveness check's lookup; a banner in the liveness check's
+	// contact and the service run's readBanner; a handshake in shakeHands. Nothing
+	// else in the package calls them.
+	for method, want := range map[string]string{
+		"Resolve":   "lookup",
+		"Banner":    "contact,readBanner",
+		"Handshake": "shakeHands",
+	} {
 		sites := callsTo(t, method)
-		if len(sites) != 1 || sites[0].fn != fn {
-			t.Errorf("%s is called at %d places %v, want exactly one, in %s", method, len(sites), funcs(sites), fn)
+		got := funcs(sites)
+		sort.Strings(got)
+		if strings.Join(got, ",") != want {
+			t.Errorf("%s is called from %v, want exactly %s", method, got, want)
 		}
 	}
 }
@@ -206,37 +229,103 @@ func funcs(ss []site) []string {
 	return out
 }
 
-func TestEveryContactIsForTheNameItWasGivenNotForAnAddress(t *testing.T) {
-	// The one call of Banner passes the parameter called name through, and what a
-	// lookup reported (an Addrs field, or the Addr of a banner) appears nowhere in
-	// its arguments.
-	s := callsTo(t, "Banner")[0]
-	if len(s.call.Args) != 3 {
-		t.Fatalf("Banner is called with %d arguments", len(s.call.Args))
+func TestEveryAskIsForTheNameItWasGivenNotForAnAddress(t *testing.T) {
+	// Each call passes the parameter called name through as the host, and what a
+	// lookup reported (an Addrs field, or the Addr of an answer) appears nowhere in
+	// its arguments. The function that makes the call takes name as a string.
+	for _, c := range []struct {
+		method, fn string
+		args       int
+	}{{"Banner", "contact", 3}, {"Banner", "readBanner", 3}, {"Handshake", "shakeHands", 4}} {
+		var s *site
+		for _, x := range callsTo(t, c.method) {
+			if x.fn == c.fn {
+				s = &x
+			}
+		}
+		if s == nil {
+			t.Fatalf("no call of %s in %s", c.method, c.fn)
+		}
+		if len(s.call.Args) != c.args {
+			t.Fatalf("%s is called with %d arguments in %s, want %d", c.method, len(s.call.Args), c.fn, c.args)
+		}
+		if id, ok := s.call.Args[1].(*ast.Ident); !ok || id.Name != "name" {
+			t.Errorf("the host passed to %s in %s is not the parameter called name", c.method, c.fn)
+		}
+		if !hasStringParam(t, c.fn, "name") {
+			t.Errorf("%s has no parameter name of type string", c.fn)
+		}
 	}
-	if id, ok := s.call.Args[1].(*ast.Ident); !ok || id.Name != "name" {
-		t.Errorf("the host passed to Banner is not the parameter called name")
-	}
+}
+
+func hasStringParam(t *testing.T, fnName, param string) bool {
+	t.Helper()
 	for _, f := range parseSource(t) {
 		for _, d := range f.Decls {
 			fn, ok := d.(*ast.FuncDecl)
-			if !ok || fn.Name.Name != "contact" {
+			if !ok || fn.Name.Name != fnName {
 				continue
 			}
 			for _, p := range fn.Type.Params.List {
 				for _, n := range p.Names {
-					if n.Name == "name" {
-						if id, ok := p.Type.(*ast.Ident); !ok || id.Name != "string" {
-							t.Errorf("name is not a string")
-						}
-						return
+					if n.Name == param {
+						id, ok := p.Type.(*ast.Ident)
+						return ok && id.Name == "string"
 					}
 				}
 			}
-			t.Fatal("contact has no parameter called name")
 		}
 	}
-	t.Fatal("contact not found")
+	return false
+}
+
+func TestAHandshakeIsAlwaysTheDefaultOneAndAskedForAfterASilentBanner(t *testing.T) {
+	var s *site
+	for _, x := range callsTo(t, "Handshake") {
+		s = &x
+	}
+	// The options are an empty literal: no version range, no server name of the
+	// caller's choosing. What a handshake offers is the transport's default.
+	lit, ok := s.call.Args[3].(*ast.CompositeLit)
+	if !ok || len(lit.Elts) != 0 || exprString(lit.Type) != "transport.HandshakeOptions" {
+		t.Errorf("the options of the handshake are not the empty transport.HandshakeOptions{}")
+	}
+
+	// In scanPort, the handshake comes after a top-level check that returns when
+	// the server said anything: a server that spoke is never asked for one.
+	for _, f := range parseSource(t) {
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Name.Name != "scanPort" {
+				continue
+			}
+			guard, call := -1, -1
+			for i, st := range fn.Body.List {
+				if is, ok := st.(*ast.IfStmt); ok && types.ExprString(is.Cond) == "len(b.Data) > 0" && guard < 0 {
+					if len(is.Body.List) == 0 {
+						t.Fatal("the guard is empty")
+					}
+					if _, ok := is.Body.List[len(is.Body.List)-1].(*ast.ReturnStmt); !ok {
+						t.Error("the guard does not end in a return")
+					}
+					guard = i
+				}
+				ast.Inspect(st, func(n ast.Node) bool {
+					if c, ok := n.(*ast.CallExpr); ok {
+						if sel, ok := c.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "shakeHands" && call < 0 {
+							call = i
+						}
+					}
+					return true
+				})
+			}
+			if guard < 0 || call < 0 || guard > call {
+				t.Fatalf("in scanPort the guard on what the server said is at statement %d and the handshake at %d", guard, call)
+			}
+			return
+		}
+	}
+	t.Fatal("scanPort not found")
 }
 
 func TestAContactIsOnlyEverMadeInsideTheLoopOverThePorts(t *testing.T) {
@@ -274,6 +363,65 @@ func exprString(e ast.Expr) string {
 		return exprString(x.X) + "." + x.Sel.Name
 	}
 	return "?"
+}
+
+func TestAServiceRunReadsOnePortAtATimeInOrderAndNeverRetries(t *testing.T) {
+	// scanPort is called from scanHost, once, inside one range loop over the
+	// configured ports and no other loop; the ask for a banner and the ask for a
+	// handshake are each made once in scanPort and not inside any loop. That is
+	// what keeps a port from being asked twice and a name from being swept.
+	for _, c := range []struct{ method, from string }{{"scanPort", "scanHost"}, {"readBanner", "scanPort"}, {"shakeHands", "scanPort"}} {
+		sites := callsTo(t, c.method)
+		if len(sites) != 1 || sites[0].fn != c.from {
+			t.Fatalf("%s is called from %v, want only %s", c.method, funcs(sites), c.from)
+		}
+		wantLoops := 0
+		if c.method == "scanPort" {
+			wantLoops = 1
+		}
+		if sites[0].fors != 0 || len(sites[0].loops) != wantLoops {
+			t.Errorf("the call of %s is inside %d range loops (%s) and %d for loops, want %d range loops and no for loop", c.method, len(sites[0].loops), loopOver(sites[0].loops), sites[0].fors, wantLoops)
+		}
+		if wantLoops == 1 && exprString(sites[0].loops[0].X) != "d.cfg.Ports" {
+			t.Errorf("scanPort is called inside a loop over %s, want d.cfg.Ports", loopOver(sites[0].loops))
+		}
+	}
+	if got := callsTo(t, "scanHost"); len(got) != 1 || got[0].fn != "DetectServices" {
+		t.Errorf("scanHost is called from %v, want only DetectServices", funcs(got))
+	}
+}
+
+func TestAServiceRunReadsNothingFromALivenessResultButTheNameStateOriginAndSources(t *testing.T) {
+	// A liveness result also holds the addresses a lookup reported, the port that
+	// answered and the ports tried. None of them may steer a service run: the ports
+	// are the settings' and the contact is by name.
+	for _, f := range parseSource(t) {
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Name.Name != "selectLive" {
+				continue
+			}
+			seen := map[string]bool{}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok {
+					if id, ok := sel.X.(*ast.Ident); ok && id.Name == "h" {
+						seen[sel.Sel.Name] = true
+					}
+				}
+				return true
+			})
+			var got []string
+			for name := range seen {
+				got = append(got, name)
+			}
+			sort.Strings(got)
+			if strings.Join(got, ",") != "Name,Origin,Sources,State" {
+				t.Errorf("selectLive reads %v of a host, want Name,Origin,Sources,State", got)
+			}
+			return
+		}
+	}
+	t.Fatal("selectLive not found")
 }
 
 func TestThereIsOnePoolOfWorkersAndNothingElseRunsInTheBackground(t *testing.T) {

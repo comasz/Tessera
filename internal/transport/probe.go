@@ -175,6 +175,16 @@ type Handshake struct {
 	VerifyError error
 }
 
+// VersionName is the negotiated TLS version in words, such as "TLS 1.3". A
+// value the tls package does not know is written as a hexadecimal number.
+func (h *Handshake) VersionName() string { return tls.VersionName(h.Version) }
+
+// CipherSuiteName is the negotiated cipher suite by its standard name, such as
+// "TLS_AES_128_GCM_SHA256". A suite the tls package does not know is written as
+// a hexadecimal number. Both names are produced here, from numbers, so nothing a
+// server said is in them.
+func (h *Handshake) CipherSuiteName() string { return tls.CipherSuiteName(h.CipherSuite) }
+
 // Handshake connects to host on port, performs a TLS handshake and closes the
 // connection. Nothing is sent after the handshake: no request, no data. The
 // certificate is read even when it is not trusted; whether it is, and why not,

@@ -19,9 +19,10 @@ import (
 
 // call is one thing the fake prober was asked.
 type call struct {
-	kind string // "resolve" or "banner"
+	kind string // "resolve", "banner" or "handshake"
 	host string
 	port int
+	opts transport.HandshakeOptions // what a handshake was asked to offer
 }
 
 // fakeProber stands in for the transport's prober. It answers from functions a
@@ -34,6 +35,9 @@ type fakeProber struct {
 	// documentation address, and every port refuses the connection.
 	resolve func(ctx context.Context, host string) (*transport.Resolution, error)
 	banner  func(ctx context.Context, host string, port int) (*transport.Banner, error)
+	// handshake answers a handshake. Nil means the default: the server is not a
+	// TLS server and ends the handshake.
+	handshake func(ctx context.Context, host string, port int) (*transport.Handshake, error)
 	// enter runs at the start of every call, before it answers, so a test can hold
 	// a call open or end the context at a chosen moment.
 	enter func(c call)
@@ -77,6 +81,16 @@ func (f *fakeProber) Banner(ctx context.Context, host string, port int) (*transp
 }
 
 var errConnRefused = errors.New("dial tcp 192.0.2.10:80: connect: connection refused")
+
+var errNotTLS = errors.New("the server did not complete a TLS handshake: tls: first record does not look like a TLS handshake")
+
+func (f *fakeProber) Handshake(ctx context.Context, host string, port int, opts transport.HandshakeOptions) (*transport.Handshake, error) {
+	defer f.begin(call{kind: "handshake", host: host, port: port, opts: opts})()
+	if f.handshake != nil {
+		return f.handshake(ctx, host, port)
+	}
+	return nil, errNotTLS
+}
 
 // accepts is a banner function for a server that accepts connections on the
 // given ports and refuses the rest.
