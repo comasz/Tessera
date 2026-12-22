@@ -14,7 +14,7 @@ import (
 func FuzzSpellingAndText(f *testing.F) {
 	for _, s := range []string{
 		"", "www.example.com", "WWW.Example.COM.", "example.com..", "192.0.2.7", "::ffff:192.0.2.7", "2001:DB8::1",
-		"fe80::1%eth0", "a b", "a/b", ".", "..", "x\x00y", "‮", "bad\xffbytes", strings.Repeat("a", 300),
+		"fe80::1%eth0", "a b", "a/b", ".", "..", "x\x00y", "\u202e", "bad\xffbytes", strings.Repeat("a", 300),
 	} {
 		f.Add(s)
 	}
