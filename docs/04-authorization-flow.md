@@ -161,6 +161,26 @@ What a refusal ends depends on what it is about. A refusal that concerns one nam
 
 The result counts the lookups and the connections the run asked for. They match the audit log when nothing was turned away before a decision; a request the transport never accepts (a form of name or a port it does not list) or one held back by the rate limit writes no record, and a refusal after a decision writes two.
 
+## Service runs
+
+The service step (see the scanner spec) is a client of the prober's two connection doors and adds none of its own. It is handed a prober that the transport bound to one warrant, one run and the active-safe tier, and it can call two things on it, a banner read and a TLS handshake. It cannot look a name up, pick a tier, build a request or hold a connection. A test reads its source to keep it that way: it imports nothing that reaches a network, it asks for a banner in one place and for a handshake in one place, the host it asks about is always the name it was given and the handshake options are the empty default, and a port is asked about from one place, inside one loop over the configured ports, so a port is not asked twice and a name is not swept. A second test pins that the handshake is asked for only after a banner that held no bytes, so a server that has already spoken is not sent a client hello, and a third that the only things read from a liveness result are the name, its state, its origin and its sources.
+
+Each port costs the records those doors write: one `tcp-banner` record, and one `tls-handshake` record when the server stayed silent. A refusal after the decision, because the name now points at an address the warrant does not permit, adds a `dns-recheck` record as it does anywhere else. A name the warrant does not cover that gets into a result built by hand is refused by the engine at its first connection: one refused record, no name lookup, no connection, and its other ports are not asked about. A warrant that ends or is revoked while a run is in progress stops it at the next decision. Because a connection looks the name up again, an address that changed since the liveness run is judged again, on its own.
+
+```json
+{
+  "enum": {
+    "service_ports": [21, 22, 25, 80, 443, 465, 587, 993, 995, 8080, 8443],
+    "max_banner_chars": 200,
+    "max_cert_names": 16
+  }
+}
+```
+
+`service_ports` lists up to sixteen ports, each one of `checks.ports` and none twice, read in the order written, and an empty list turns the step off, so emptying `checks.ports` to probe nothing means emptying this list as well. `max_banner_chars` is between 16 and 1024 and `max_cert_names` between 1 and 100. `max_hosts` and `concurrency` bound a service run as they do a liveness run.
+
+The result counts the banner reads and the handshakes the run asked for. As in a liveness run they match the audit log when nothing was turned away before a decision, and a refusal after a decision writes two records.
+
 ## Passive lookups at a third-party source
 
 A passive check sends nothing to the target. It asks somebody else, such as a certificate transparency search, what they know about a domain. That is the one case where the transport talks to a host the warrant does not name, so it is narrower than anything else the transport does.

@@ -229,9 +229,10 @@ type EnumSettings struct {
 	// after emptying checks.ports.
 	ServicePorts []int `json:"service_ports"`
 	// MaxBannerChars caps how much of what a server said first is kept, as text
-	// (default 200, between 16 and 1024). The first line is kept, with every byte
-	// that is not printable ASCII replaced; the rest of what the server sent is
-	// dropped. The read itself is bounded by tcp.max_banner_bytes.
+	// (default 200, between 16 and 1024). The text is printable ASCII on one line,
+	// with every run of other bytes replaced by one dot; what is past the cap is
+	// dropped and the cut is marked. The read itself is bounded by
+	// tcp.max_banner_bytes.
 	MaxBannerChars int `json:"max_banner_chars"`
 	// MaxCertNames caps how many of the names a certificate lists are kept for a
 	// service (default 16, between 1 and 100). The count of all of them is kept
