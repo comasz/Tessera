@@ -58,6 +58,25 @@ The results of the three collectors are merged into one set before the operator 
 - TLS handshakes to read the certificate and negotiated parameters.
 - HTTP(S) requests for status, headers and server identification, fetching only normal resources.
 
+The first enumeration step is a liveness check, in `internal/enum`. For each name a warrant covers it asks whether the name exists and answers. The names are the hosts the warrant lists itself (by name, or as a single address), then the discovered candidates the warrant's scope says it covers, in name order. The scope is asked again for every candidate: the `InScope` mark a merge left on it is not read, so a stale or forged mark cannot put a name on the list. A wildcard names no host and a range would have to be swept, so neither is expanded; the names under a wildcard come from discovery. Nothing here widens a scope. A name is asked about because the scope already covers it, and the transport still decides and records every lookup and every connection.
+
+For each name the check looks the name up once, then tries the liveness ports in order (`enum.liveness_ports`, default 443 and then 80), one connection each, and stops at the first that accepts. The connection is a banner read: it connects, listens and sends nothing. A name that answers on the first port is contacted once. The check always asks about the name. The addresses a lookup reports are kept as a report and never contacted, because a name in scope can point at any number of machines that are not the operator's, and the transport looks the name up again and connects only to an address it has just checked. What a server says in its banner is dropped: an accepted connection is the finding.
+
+What comes back is one entry per name, in the order of the plan, with a state.
+
+| State | Meaning |
+| --- | --- |
+| `live` | The name resolved and a connection to a liveness port was accepted. It says nothing about what is behind it: a firewall or a proxy can accept for a machine that is not there. |
+| `no-answer` | The name resolved, but nothing accepted a connection on the ports tried. |
+| `no-such-name` | The resolver said the name has no address. Nothing was contacted. |
+| `refused` | The transport would not ask: the warrant does not cover the name, has ended, or the name points at an address the warrant does not permit. It is not a verdict on the name. |
+| `failed` | The check could not tell: a timeout, a resolver failure, the rate limit, a request the transport will not build. |
+| `not-checked` | The run stopped before the name was reached. |
+
+A refusal that concerns the whole run and not the name (the warrant ended or was revoked, the tier or an approval does not fit, the audit record could not be written, or a reason the check does not know) ends the run: the names not yet reached are `not-checked`, and the error says why, instead of the engine refusing every remaining name in turn. A cancelled run returns what it has, with the names it did not reach marked.
+
+How much one run does is bounded by the settings: `enum.max_hosts` names (default 200; the warrant's own hosts come first and the rest are counted as left out), `enum.concurrency` at a time (default 4) and at most four liveness ports, each one of `checks.ports` (an empty list turns the check off). A name is never retried and a name given twice is asked about once, so the most a run can do is one lookup and one connection per port for each of `max_hosts` names, under the transport's rate limits. The candidate itself stays unverified: what the check finds is a fact kept in the result, with the sources that named the name, and nothing is added to a scope because a name is live.
+
 ## Posture checks
 
 Each check declares its tier, reads only what the enforced transport returned, and produces findings.
@@ -69,7 +88,7 @@ Each check declares its tier, reads only what the enforced transport returned, a
 
 ## Settings
 
-Every rate limit, timeout, port list, NAT64 prefix list, passive source list, tier default and threshold lives in one settings file with documented defaults. Secrets (vulnerability-feed and AI keys) come only from the environment.
+Every rate limit, timeout, port list, NAT64 prefix list, passive source list, enumeration limit, tier default and threshold lives in one settings file with documented defaults. Secrets (vulnerability-feed and AI keys) come only from the environment.
 
 ## Build phases
 

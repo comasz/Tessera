@@ -85,8 +85,7 @@ func knownSources(c Candidate) []Source {
 	}
 	var out []Source
 	for _, s := range in {
-		switch s {
-		case SourceCT, SourcePassiveDNS, SourcePublicRecords:
+		if s.Known() {
 			out = addSource(out, s)
 		}
 	}

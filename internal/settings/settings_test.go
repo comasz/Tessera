@@ -508,3 +508,134 @@ func TestTheNumberOfAddressesOneLookupReturnsIsBounded(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestEnumDefaultsAndPartialOverride(t *testing.T) {
+	d := Default().Enum
+	if d.MaxHosts != 200 || d.Concurrency != 4 || len(d.LivenessPorts) != 2 || d.LivenessPorts[0] != 443 || d.LivenessPorts[1] != 80 {
+		t.Fatalf("documented default changed: %+v", d)
+	}
+	// Setting one field leaves the others at their defaults.
+	s, err := Parse(strings.NewReader(`{"enum":{"max_hosts":10}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Enum.MaxHosts != 10 || s.Enum.Concurrency != 4 || len(s.Enum.LivenessPorts) != 2 {
+		t.Fatalf("override lost defaults: %+v", s.Enum)
+	}
+	// A list replaces the default list instead of adding to it, and keeps its order.
+	s, err = Parse(strings.NewReader(`{"enum":{"liveness_ports":[8443,22]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Enum.LivenessPorts; len(got) != 2 || got[0] != 8443 || got[1] != 22 {
+		t.Fatalf("liveness ports = %v", got)
+	}
+}
+
+func TestEnumBoundsAreEnforcedAndNameTheSetting(t *testing.T) {
+	for _, in := range []string{
+		`{"enum":{"max_hosts":1}}`,
+		`{"enum":{"max_hosts":5000}}`,
+		`{"enum":{"concurrency":1}}`,
+		`{"enum":{"concurrency":32}}`,
+		`{"enum":{"liveness_ports":[80]}}`,
+		`{"enum":{"liveness_ports":[21,22,25,80]}}`,
+		`{"enum":{"liveness_ports":[]}}`,
+		`{"enum":{"liveness_ports":null}}`,
+	} {
+		if _, err := Parse(strings.NewReader(in)); err != nil {
+			t.Errorf("%s: %v", in, err)
+		}
+	}
+	for in, setting := range map[string]string{
+		`{"enum":{"max_hosts":0}}`:                      "enum.max_hosts",
+		`{"enum":{"max_hosts":-5}}`:                     "enum.max_hosts",
+		`{"enum":{"max_hosts":5001}}`:                   "enum.max_hosts",
+		`{"enum":{"concurrency":0}}`:                    "enum.concurrency",
+		`{"enum":{"concurrency":33}}`:                   "enum.concurrency",
+		`{"enum":{"concurrency":-1}}`:                   "enum.concurrency",
+		`{"enum":{"liveness_ports":[21,22,25,80,443]}}`: "enum.liveness_ports",
+		`{"enum":{"liveness_ports":[80,80]}}`:           "enum.liveness_ports",
+		`{"enum":{"liveness_ports":[0]}}`:               "enum.liveness_ports",
+		`{"enum":{"liveness_ports":[70000]}}`:           "enum.liveness_ports",
+	} {
+		_, err := Parse(strings.NewReader(in))
+		if err == nil || !strings.Contains(err.Error(), setting) {
+			t.Errorf("%s: got %v, want a refusal that names %s", in, err, setting)
+		}
+	}
+	// Not numbers, or not settings at all: refused as a file.
+	for _, in := range []string{
+		`{"enum":{"max_hosts":"10"}}`,
+		`{"enum":{"concurrency":2.5}}`,
+		`{"enum":{"liveness_ports":["443"]}}`,
+		`{"enum":{"max_host":10}}`,
+	} {
+		if _, err := Parse(strings.NewReader(in)); err == nil {
+			t.Errorf("%s was accepted", in)
+		}
+	}
+}
+
+func TestALivenessPortMustBeOneAProbeMayUse(t *testing.T) {
+	// 8080 is listed for checks, so it may be a liveness port; 9999 is not.
+	if _, err := Parse(strings.NewReader(`{"enum":{"liveness_ports":[8080]}}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Parse(strings.NewReader(`{"enum":{"liveness_ports":[443,9999]}}`))
+	if err == nil || !strings.Contains(err.Error(), "enum.liveness_ports") || !strings.Contains(err.Error(), "9999") || !strings.Contains(err.Error(), "checks.ports") {
+		t.Fatalf("got %v", err)
+	}
+	// An exposed-service port is probed to see whether it should not be
+	// reachable. It does not stand in for "this name is live".
+	_, err = Parse(strings.NewReader(`{"enum":{"liveness_ports":[3306]}}`))
+	if err == nil || !strings.Contains(err.Error(), "3306") {
+		t.Fatalf("an exposed port was accepted as a liveness port: %v", err)
+	}
+	// Taking a port out of checks.ports while the default liveness list still
+	// names it is a mistake the operator is told about, not a silent change.
+	_, err = Parse(strings.NewReader(`{"checks":{"ports":[443]}}`))
+	if err == nil || !strings.Contains(err.Error(), "port 80") {
+		t.Fatalf("got %v", err)
+	}
+	// Both together are fine.
+	if _, err := Parse(strings.NewReader(`{"checks":{"ports":[443]},"enum":{"liveness_ports":[443]}}`)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnumSettingsBuiltInCodeCannotSkipTheChecks(t *testing.T) {
+	for name, edit := range map[string]func(*Settings){
+		"no hosts":           func(s *Settings) { s.Enum.MaxHosts = 0 },
+		"too many hosts":     func(s *Settings) { s.Enum.MaxHosts = 1 << 20 },
+		"no workers":         func(s *Settings) { s.Enum.Concurrency = 0 },
+		"too many workers":   func(s *Settings) { s.Enum.Concurrency = 1000 },
+		"too many ports":     func(s *Settings) { s.Enum.LivenessPorts = []int{21, 22, 25, 80, 443} },
+		"a port not allowed": func(s *Settings) { s.Enum.LivenessPorts = []int{31337} },
+	} {
+		s := Default()
+		edit(&s)
+		if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "enum.") {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+	if MaxLivenessPorts != 4 {
+		t.Errorf("MaxLivenessPorts = %d: the documented limit is four", MaxLivenessPorts)
+	}
+}
+
+func TestAnEmptyLivenessListTurnsTheCheckOffSoProbingCanBeSwitchedOff(t *testing.T) {
+	// Emptying checks.ports is how an operator says "probe nothing". It stays
+	// possible, and the liveness list has to be emptied with it.
+	_, err := Parse(strings.NewReader(`{"checks":{"ports":[],"exposed_ports":[]}}`))
+	if err == nil || !strings.Contains(err.Error(), "enum.liveness_ports") {
+		t.Fatalf("a liveness port with nothing to probe was accepted: %v", err)
+	}
+	s, err := Parse(strings.NewReader(`{"checks":{"ports":[],"exposed_ports":[]},"enum":{"liveness_ports":[]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Enum.LivenessPorts) != 0 || len(s.Checks.Ports) != 0 {
+		t.Fatalf("settings = %+v", s)
+	}
+}

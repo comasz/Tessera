@@ -533,6 +533,7 @@ func TestTheProbePortsAreTheSettingsPortLists(t *testing.T) {
 	s := settings.Default()
 	s.Checks.Ports = []int{22, 443}
 	s.Checks.ExposedPorts = []int{3306, 443}
+	s.Enum.LivenessPorts = []int{443} // 80 is no longer one of the ports
 	e := newEnv(t, loopbackScope, authz.TierActiveSafe)
 	l, err := New(Config{Engine: e.engine, Settings: s})
 	if err != nil {
@@ -553,6 +554,7 @@ func TestTheProbePortsAreTheSettingsPortLists(t *testing.T) {
 	}
 	// With no lists at all there is nothing a probe may connect to.
 	s.Checks.Ports, s.Checks.ExposedPorts = nil, nil
+	s.Enum.LivenessPorts = nil // and with it, nothing to check for liveness either
 	l, err = New(Config{Engine: e.engine, Settings: s})
 	if err != nil {
 		t.Fatal(err)

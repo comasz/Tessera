@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
+	"sort"
 	"strings"
 )
 
@@ -130,6 +132,28 @@ func (s *Scope) Contains(host string) bool {
 		}
 	}
 	return false
+}
+
+// Hosts lists the single hosts the scope names itself: the host names, sorted,
+// then the single IP addresses, in address order. A wildcard and a range name no
+// host of their own, so they are not listed: finding what lies under them takes
+// a source that knows the names, and visiting every address of a range would be
+// a sweep. Every entry returned is one Contains accepts. The list is a copy.
+func (s *Scope) Hosts() []string {
+	out := make([]string, 0, len(s.hosts)+len(s.addrs))
+	for h := range s.hosts {
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	addrs := make([]netip.Addr, 0, len(s.addrs))
+	for a := range s.addrs {
+		addrs = append(addrs, a)
+	}
+	slices.SortFunc(addrs, netip.Addr.Compare)
+	for _, a := range addrs {
+		out = append(out, a.String())
+	}
+	return out
 }
 
 // ContainsAddr reports whether a resolved address is in scope. A hostname

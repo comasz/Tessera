@@ -139,6 +139,28 @@ A report is not a permit. A name in scope vouches for any public address it poin
 }
 ```
 
+## Liveness runs
+
+The liveness check (see the scanner spec) is a client of the prober's two doors and adds none of its own. It is handed a prober that the transport bound to one warrant, one run and the active-safe tier, and it can call two things on it, a name lookup and a banner read. It cannot pick a tier, build a request or hold a connection, and a test reads its source to keep it that way: it imports nothing that reaches a network, it asks for a lookup in one place and for a connection in one place, and the host it asks about is always the name it was given.
+
+Each name costs the records those doors write: one `dns-resolve` record for the lookup, and one `tcp-banner` record for each port tried, which is one when the first port answers. A refusal after the decision, because the answer held an address the warrant does not permit, adds a `dns-recheck` record as it does anywhere else. A name the plan took from a source but the warrant does not cover is never put on the list. If one gets onto a list built by hand, the engine refuses it at the lookup: one refused record, no name lookup, no connection.
+
+What a refusal ends depends on what it is about. A refusal that concerns one name (the warrant does not cover it, or it points at an address the warrant does not permit) leaves that name `refused` and the run goes on. Any other refusal applies to every name, so the run stops at once and the names not yet reached are `not-checked`. A reason the check does not recognise is treated this way too. This includes a record that cannot be written, because then nothing may be sent. A warrant that ends or is revoked while a run is in progress stops it at the next decision, whether that is a lookup or a connection.
+
+```json
+{
+  "enum": {
+    "max_hosts": 200,
+    "concurrency": 4,
+    "liveness_ports": [443, 80]
+  }
+}
+```
+
+`max_hosts` is between 1 and 5000, `concurrency` between 1 and 32, and `liveness_ports` lists up to four ports, each one of `checks.ports`, tried in the order written. An empty list turns the check off, which is what to do after emptying `checks.ports` to probe nothing. The rate limits above still hold however many names are open at once.
+
+The result counts the lookups and the connections the run asked for. They match the audit log when nothing was turned away before a decision; a request the transport never accepts (a form of name or a port it does not list) or one held back by the rate limit writes no record, and a refusal after a decision writes two.
+
 ## Passive lookups at a third-party source
 
 A passive check sends nothing to the target. It asks somebody else, such as a certificate transparency search, what they know about a domain. That is the one case where the transport talks to a host the warrant does not name, so it is narrower than anything else the transport does.

@@ -23,12 +23,24 @@ const (
 	SourcePublicRecords Source = "public-records"
 )
 
+// Known reports whether s is one of the sources above. Text that claims some
+// other source is not believed: it is left out where candidates are merged and
+// where they are handed to the enumeration step.
+func (s Source) Known() bool {
+	switch s {
+	case SourceCT, SourcePassiveDNS, SourcePublicRecords:
+		return true
+	}
+	return false
+}
+
 // Status says how far a candidate has been confirmed.
 type Status string
 
 // StatusUnverified is the only status a passive source can produce. Only an
-// active-safe check, run under a warrant that covers the name, may move a
-// candidate past it, and that happens outside this package.
+// active-safe check, run under a warrant that covers the name, can find out more,
+// and what it finds is kept outside this package as a fact about the name (see
+// enum.Host). A candidate is never changed by it and stays unverified.
 const StatusUnverified Status = "unverified"
 
 // Candidate is a name a public source says exists. It is a lead, not a fact.

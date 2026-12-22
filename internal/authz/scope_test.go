@@ -99,3 +99,48 @@ func TestScopeMasksHostBits(t *testing.T) {
 		t.Error("range with host bits set should still cover its network")
 	}
 }
+
+func TestHostsListsOnlyWhatTheScopeNamesItself(t *testing.T) {
+	s, err := ParseScope([]string{
+		"WWW.Example.com.", "api.example.com", "*.example.net", "192.0.2.0/24", "198.51.100.7",
+		"2001:db8::5", "::ffff:203.0.113.9", "app.example.org", "10.0.0.0/8",
+	}, DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Names first, sorted and in the form the scope compares them in, then single
+	// addresses in address order. The wildcard and the ranges name no host.
+	want := []string{"api.example.com", "app.example.org", "www.example.com", "198.51.100.7", "203.0.113.9", "2001:db8::5"}
+	got := s.Hosts()
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("Hosts() = %v, want %v", got, want)
+	}
+	// Everything listed is something the scope accepts.
+	for _, h := range got {
+		if !s.Contains(h) {
+			t.Errorf("Hosts() lists %q but Contains refuses it", h)
+		}
+	}
+}
+
+func TestHostsIsACopyAndSafeOnAScopeWithNoSingleHost(t *testing.T) {
+	s, err := ParseScope([]string{"*.example.com", "192.0.2.0/24"}, DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Hosts(); len(got) != 0 {
+		t.Fatalf("a wildcard and a range name no host, got %v", got)
+	}
+	s, err = ParseScope([]string{"a.example.com", "b.example.com"}, DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := s.Hosts()
+	first[0] = "evil.example.net"
+	if second := s.Hosts(); second[0] != "a.example.com" {
+		t.Fatalf("changing the returned list changed the scope: %v", second)
+	}
+	if s.Contains("evil.example.net") {
+		t.Fatal("the scope was widened through the returned list")
+	}
+}
