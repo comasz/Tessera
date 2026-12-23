@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -605,5 +606,146 @@ func TestNothingLetsACallerChooseWhereASourceIsAsked(t *testing.T) {
 	}
 	if strings.Join(exported, ",") != "Fetch,Names,Subject" {
 		t.Errorf("Sources has the methods %v, want only Fetch, Names and Subject (which only reads)", exported)
+	}
+}
+
+// funcCallSites is callSites for a function of this package as well as a method:
+// it matches a call by name whether or not it is written with a receiver.
+func funcCallSites(t *testing.T, name string) []string {
+	t.Helper()
+	var sites []string
+	for file, f := range parsePackage(t) {
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					switch fun := call.Fun.(type) {
+					case *ast.Ident:
+						if fun.Name == name {
+							sites = append(sites, file+" "+fn.Name.Name)
+						}
+					case *ast.SelectorExpr:
+						if fun.Sel.Name == name {
+							sites = append(sites, file+" "+fn.Name.Name)
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	return sites
+}
+
+func TestAFrontPageIsAskedForInOnePlaceAndInTheOrderOfEveryOtherDoor(t *testing.T) {
+	// Page checks the host and port the way a probe does, and only then asks the
+	// page client, which waits for its slot, is decided and is address-checked in
+	// the enforcer like every request. The URL is built in Page and nowhere else,
+	// from the host, the port and the scheme the caller chose and a path that is
+	// written in the function.
+	inOrder(t, "web.go", "Page", "checkProbeTarget", "pageURL", "Do")
+	if got := funcCallSites(t, "pageURL"); len(got) != 1 || got[0] != "web.go Page" {
+		t.Errorf("pageURL is called from %v, want only web.go Page", got)
+	}
+	got := callSites(t, "Do")
+	sort.Strings(got)
+	if want := "http.go Do,http.go Get,http.go Head,source.go Fetch,web.go Page"; strings.Join(got, ",") != want {
+		t.Errorf("Do is called from %v, want %s: a new way to make a request has to be looked at", got, want)
+	}
+}
+
+func TestEachKindOfClientIsBuiltInOnePlaceWithItsOwnBinding(t *testing.T) {
+	got := funcCallSites(t, "newClient")
+	sort.Strings(got)
+	if want := "layer.go Client,probe.go Prober,source.go Sources"; strings.Join(got, ",") != want {
+		t.Errorf("newClient is called from %v, want %s", got, want)
+	}
+	var built []string
+	for name, f := range parsePackage(t) {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.CompositeLit); ok {
+				if id, ok := lit.Type.(*ast.Ident); ok && id.Name == "webBinding" {
+					built = append(built, name)
+				}
+			}
+			return true
+		})
+	}
+	if len(built) != 1 || built[0] != "probe.go" {
+		t.Errorf("a webBinding is built in %v, want once, in probe.go", built)
+	}
+}
+
+func TestAFrontPageClientIsTheOnlyOneThatSkipsHTTPClientAndItsBodyIsNeverRead(t *testing.T) {
+	// A request reaches the enforcer through http.Client for every client but the
+	// front page one, which calls the enforcer itself (Transport.RoundTrip), once,
+	// in Do. Where the body of a response is read is also one place, and it is
+	// not reached when the client has a web binding.
+	got := callSites(t, "RoundTrip")
+	sort.Strings(got)
+	if want := "http.go Do,http.go RoundTrip"; strings.Join(got, ",") != want {
+		t.Errorf("RoundTrip is called from %v, want %s", got, want)
+	}
+	if got := funcCallSites(t, "readCapped"); len(got) != 1 || got[0] != "http.go Do" {
+		t.Errorf("readCapped is called from %v, want only http.go Do", got)
+	}
+	for _, f := range parsePackage(t) {
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Name.Name != "Do" || fn.Recv == nil {
+				continue
+			}
+			// The read is inside an if whose condition is c.web == nil.
+			guarded := false
+			ast.Inspect(fn, func(n ast.Node) bool {
+				is, ok := n.(*ast.IfStmt)
+				if !ok || types.ExprString(is.Cond) != "c.web == nil" {
+					return true
+				}
+				ast.Inspect(is.Body, func(m ast.Node) bool {
+					if call, ok := m.(*ast.CallExpr); ok {
+						if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "readCapped" {
+							guarded = true
+						}
+					}
+					return true
+				})
+				return true
+			})
+			if !guarded {
+				t.Error("readCapped in Do is not behind the check that the client has no web binding")
+			}
+			return
+		}
+	}
+	t.Error("Client.Do was not found")
+}
+
+func TestNothingLetsACallerChooseWhatAFrontPageRequestSays(t *testing.T) {
+	// The caller gives a host, a port and whether to use TLS. If Page took a URL,
+	// a path, a header or a method, the request could be made to say anything.
+	m, ok := reflect.TypeOf(&Prober{}).MethodByName("Page")
+	if !ok {
+		t.Fatal("Prober has no method Page")
+	}
+	var in []reflect.Kind
+	for i := 1; i < m.Type.NumIn(); i++ {
+		in = append(in, m.Type.In(i).Kind())
+	}
+	if want := []reflect.Kind{reflect.Interface, reflect.String, reflect.Int, reflect.Bool}; fmt.Sprint(in) != fmt.Sprint(want) {
+		t.Errorf("Page takes %v, want %v", in, want)
+	}
+	// What comes back holds only numbers, text and a map of text: nothing that can be written to.
+	var fields []string
+	pt := reflect.TypeOf(Page{})
+	for i := range pt.NumField() {
+		fields = append(fields, pt.Field(i).Name+" "+pt.Field(i).Type.String())
+	}
+	want := "Port int,Secure bool,Status int,Proto string,Header map[string][]string,Redirect *transport.Redirect"
+	if got := strings.Join(fields, ","); got != want {
+		t.Errorf("Page has the fields %s, want %s: any new one has to be looked at", got, want)
 	}
 }

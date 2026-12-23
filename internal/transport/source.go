@@ -273,7 +273,7 @@ func (l *Layer) Sources(c PassiveCheck) (*Sources, error) {
 	check := Check{WarrantID: c.WarrantID, RunID: c.RunID, Tier: authz.TierPassive}
 	s := &Sources{layer: l, check: check, subject: subject, clients: make(map[string]*Client, len(l.sources))}
 	for name, srv := range l.sources {
-		s.clients[name] = newClient(l, check, newSourceBinding(name, srv, subject))
+		s.clients[name] = newClient(l, check, newSourceBinding(name, srv, subject), nil)
 	}
 	return s, nil
 }

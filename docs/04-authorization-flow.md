@@ -181,6 +181,42 @@ Each port costs the records those doors write: one `tcp-banner` record, and one 
 
 The result counts the banner reads and the handshakes the run asked for. As in a liveness run they match the audit log when nothing was turned away before a decision, and a refusal after a decision writes two records.
 
+## Front pages and web runs
+
+Enumeration also asks what a web server says about itself. That is one more door on the prober, `Prober.Page`, and it is the narrowest way Tessera puts an HTTP request on a target: a GET of `/`, and nothing else the caller can shape.
+
+**What the caller chooses.** A host, a port, and whether to use TLS. The transport builds the request: the URL is the scheme, the host, the port when it is not the scheme's own, and the path `/`; the headers are `Accept` and the User-Agent from the settings. There is no way to name another path, add a query, use another method, send a cookie or a credential, or give a body. The host has to be a plain name or an address in its usual form, as for a probe, and the port one the settings list (`checks.ports` or `checks.exposed_ports`). Anything else fails before a decision, so nothing is recorded and nothing was sent.
+
+**The order is the order of every HTTP request.** The request takes its slot under the rate limits, the engine decides it and writes the record (action `http-get`, the detail `GET http://name:port/`, with the query left out as always), the name is looked up and every address in the answer is checked against the warrant, and only then is a connection made, to a checked address, with the socket-level check as a second guard. A refusal on the name is one record and the name is never looked up; a refusal on the answer is a second `dns-recheck` record. A page asked for at a port nothing accepts on is an allowed request that nobody answered, so it has its one record too.
+
+**Ports.** A warrant covers hosts, not ports, and the general HTTP client, which nothing in enumeration uses, still takes any port. The front page door does not. It is held to the settings' port lists in two places, once by the door before anything is attempted, and once more by the client it uses, which admits only a GET of the root path at a plain host on a listed port and turns anything else away before the rate limit and the decision. A scan therefore cannot turn into a port sweep through the web step, however its ports are chosen. The ports the step asks on are the operator's two lists (see below), which must themselves be probe ports.
+
+**Redirects are not followed.** A redirect answer is reported with where it points (scheme, host, port and path, never a query or credentials) and nothing more is requested, so there is no redirect hop to decide and nothing a server says can lead the scan to another host, another name in the warrant or another port. This also means a server whose `Location` is odd still gives its page.
+
+**Nothing is read past the headers.** The answer is read as far as its header block, which the settings bound (`http.max_header_bytes`), and the connection is closed. The body is not read, and the whole request has the budget of `timeouts.request`, so a server that sends nothing, or promises a body that never comes, holds the request no longer than any other. Compression is not asked for, a connection is not reused and no cookie is kept.
+
+**TLS is read over a verified connection.** An https page is read only if the certificate verifies against the trusted roots for the name. A server whose certificate does not is an error (the step reports the port as failed and says why), nothing is sent to it, and the request still has its record. Reading a certificate that does not verify is what the handshake door is for. It is also the only place that skips verification, and the front page door never does.
+
+Three outcomes are told apart in the error, as for a lookup: a name that does not exist (`ErrNoSuchHost`), a port nothing accepts on (`ErrNoConnection`), and a refusal. None of the first two is a refusal; any other failure (a server that does not speak HTTP, a header block over the limit, a timeout) is an ordinary error.
+
+**The web step** (see the scanner spec) is a client of this one door. It is handed a prober the transport bound to one warrant, one run and the active-safe tier, and it can call one thing on it, `Page`. A test reads its source to keep it that way: it imports nothing that reaches a network, it asks in one place, the host it asks about is always the name it was given, the port and the scheme are those of the endpoint from the settings, each endpoint is asked about once from inside one loop, and the headers of an answer are read in one place, which keeps only the names on the fixed list.
+
+Each request costs one `http-get` record. A refusal after the decision, because the name now points at an address the warrant does not permit, adds a `dns-recheck` record. A name the warrant does not cover that gets into a result built by hand is refused by the engine at its first request: one refused record, no name lookup, no connection, and its other ports are not asked. A warrant that ends or is revoked while a run is in progress stops it at the next decision. Because a request looks the name up again, an address that changed since the liveness run is judged again, on its own.
+
+```json
+{
+  "enum": {
+    "https_ports": [443, 8443],
+    "http_ports": [80, 8080],
+    "max_header_chars": 512
+  }
+}
+```
+
+`https_ports` and `http_ports` list at most eight ports between them, each one of `checks.ports`, none twice and none in both lists, asked in the order written with the TLS ports first, and two empty lists turn the step off, so emptying `checks.ports` to probe nothing means emptying these as well. `max_header_chars` is between 16 and 4096. `max_hosts` and `concurrency` bound a web run as they do the others.
+
+The result counts the pages the run asked for. As in the other runs they match the audit log when nothing was turned away before a decision, and a refusal after a decision writes two records.
+
 ## Passive lookups at a third-party source
 
 A passive check sends nothing to the target. It asks somebody else, such as a certificate transparency search, what they know about a domain. That is the one case where the transport talks to a host the warrant does not name, so it is narrower than anything else the transport does.

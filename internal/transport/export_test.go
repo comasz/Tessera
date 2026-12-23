@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -134,6 +136,8 @@ type fixtureServer struct {
 	// application counts the bytes a client sent after a TLS handshake, which a
 	// plain server never has.
 	application atomic.Int64
+	// requests counts the HTTP requests a web server handled.
+	requests atomic.Int64
 }
 
 // ProbeOptions changes what NewProbeFixture builds.
@@ -282,6 +286,57 @@ func (f *ProbeFixture) ServeTLS(address string, trust bool) {
 	f.routes[address] = ln.Addr().String()
 	f.servers[address] = srv
 	f.mu.Unlock()
+}
+
+// ServeWeb starts a local web server behind address ("192.0.2.10:80") that
+// answers with h. It counts the connections it accepts and the requests it
+// handles (see Requests).
+func (f *ProbeFixture) ServeWeb(address string, h http.Handler) { f.serveWeb(address, h, false, false) }
+
+// ServeWebTLS is ServeWeb over TLS, with the one certificate every test server
+// here shares (which covers example.com and its subdomains). With trust, the
+// layer's roots include that certificate, so a connection verifies it; without,
+// it does not, and a client that insists on verifying never sends a request.
+func (f *ProbeFixture) ServeWebTLS(address string, trust bool, h http.Handler) {
+	f.serveWeb(address, h, true, trust)
+}
+
+func (f *ProbeFixture) serveWeb(address string, h http.Handler, secure, trust bool) {
+	f.e.t.Helper()
+	srv := &fixtureServer{}
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.requests.Add(1)
+		h.ServeHTTP(w, r)
+	}))
+	ts.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			srv.accepted.Add(1)
+		}
+	}
+	ts.Config.ErrorLog = log.New(io.Discard, "", 0) // a refused certificate is expected, not noise
+	if secure {
+		ts.StartTLS()
+		if trust {
+			f.e.roots.AddCert(ts.Certificate())
+		}
+	} else {
+		ts.Start()
+	}
+	f.e.t.Cleanup(ts.Close)
+	f.mu.Lock()
+	f.routes[address] = ts.Listener.Addr().String()
+	f.servers[address] = srv
+	f.mu.Unlock()
+}
+
+// Requests is how many HTTP requests the web server behind address has handled.
+func (f *ProbeFixture) Requests(address string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s := f.servers[address]; s != nil {
+		return int(s.requests.Load())
+	}
+	return 0
 }
 
 // countingConn counts the bytes read from a connection.

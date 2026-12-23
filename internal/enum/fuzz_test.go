@@ -4,6 +4,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"unicode"
@@ -178,6 +179,94 @@ func FuzzAServiceRunAsksOnlyAboutPlainNamesAndTheConfiguredPorts(f *testing.F) {
 		}
 		if ok != (len(res.Hosts) == 1) || (!ok && res.Invalid != 1) {
 			t.Fatalf("%q: ok %v, hosts %d, invalid %d", name, ok, len(res.Hosts), res.Invalid)
+		}
+	})
+}
+
+// FuzzWhatAServerSaysInAPageIsCleanAndBounded gives a page arbitrary header
+// names and values, an arbitrary protocol and an arbitrary redirect. Whatever it
+// is, only the headers on the list are kept, each once and in the order of the
+// list, every text is printable ASCII within its limit, and no count is wrong.
+func FuzzWhatAServerSaysInAPageIsCleanAndBounded(f *testing.F) {
+	for _, s := range []string{
+		"", "nginx/1.25", "\x00\x1b[2J", "a\r\nb", "\u202e", "bad\xffbytes", strings.Repeat("a", 600), " a ,  b ", ",,,", "x, y",
+	} {
+		f.Add("Server", s, s, s, s, s, uint8(20), uint16(301))
+		f.Add("x-frame-options", s, s, s, s, s, uint8(200), uint16(200))
+		f.Add("Set-Cookie", s, s, s, s, s, uint8(5), uint16(0))
+	}
+	f.Fuzz(func(t *testing.T, key, v1, v2, proto, host, path string, limit uint8, status uint16) {
+		n := int(limit) + 1
+		pg := &transport.Page{
+			Status: int(status), Proto: proto,
+			Header: map[string][]string{key: {v1, v2}, "Server": {v2}, "Set-Cookie": {v1}, "X-Secret": {v2}},
+		}
+		if status%3 == 0 {
+			pg.Redirect = &transport.Redirect{Status: 301, Readable: v1 != "", Scheme: proto, Host: host, Port: int(status) * 3, Path: path}
+		}
+		w := &webReader{cfg: WebConfig{MaxHeaderChars: n}}
+		facts, ok := w.pageFacts("a.example.com", pg)
+		if ok != (status >= 100 && status <= 999) {
+			t.Fatalf("status %d: ok %v", status, ok)
+		}
+		if !ok {
+			return
+		}
+		clean := func(what, s string, limit int) {
+			if len(s) > limit || !printableASCII(s) || strings.HasPrefix(s, " ") || strings.HasSuffix(s, " ") {
+				t.Fatalf("%s = %q (limit %d)", what, s, limit)
+			}
+		}
+		clean("proto", facts.Proto, maxProtoText)
+		last := -1
+		for _, h := range facts.Headers {
+			at := slices.Index(webHeaders, h.Name)
+			if at < 0 || at <= last {
+				t.Fatalf("header %q is not on the list, or is out of order or repeated: %+v", h.Name, facts.Headers)
+			}
+			last = at
+			clean("header "+h.Name, h.Value, n)
+			if h.Count < 1 || h.Count > 4 {
+				t.Fatalf("header %s counted %d times", h.Name, h.Count)
+			}
+		}
+		if r := facts.Redirect; r != nil {
+			clean("scheme", r.Scheme, maxSchemeText)
+			clean("host", r.Host, maxNameText)
+			clean("path", r.Path, n)
+			if strings.ContainsAny(r.Path, "?#") || r.Port < 0 || r.Port > 65535 || (!r.Readable && (r.Scheme != "" || r.Host != "" || r.Path != "" || r.Port != 0 || r.SameName)) {
+				t.Fatalf("redirect = %+v", *r)
+			}
+		}
+	})
+}
+
+// FuzzHeaderTextIsBoundedAndStable joins arbitrary values and checks the text is
+// within the limit, clean, and says it was cut when something was lost.
+func FuzzHeaderTextIsBoundedAndStable(f *testing.F) {
+	for _, s := range []string{"", "a", "a, b", strings.Repeat("a", 300), "\x00", "a\x00b"} {
+		f.Add(s, s, s, uint8(10))
+	}
+	f.Fuzz(func(t *testing.T, a, b, c string, limit uint8) {
+		n := int(limit) + 1
+		text, cut := headerText([]string{a, b, c}, n)
+		if len(text) > n || !printableASCII(text) || strings.HasSuffix(text, " ") || strings.HasPrefix(text, " ") {
+			t.Fatalf("headerText(%q, %q, %q, %d) = %q", a, b, c, n, text)
+		}
+		var whole strings.Builder
+		for _, v := range []string{a, b, c} {
+			if t, _ := bannerText([]byte(v), 1<<20); t != "" {
+				if whole.Len() > 0 {
+					whole.WriteString(", ")
+				}
+				whole.WriteString(t)
+			}
+		}
+		if lost := whole.Len() > len(text); lost && !cut {
+			t.Fatalf("text %q is shorter than %q and does not say it was cut", text, whole.String())
+		}
+		if !strings.HasPrefix(whole.String(), text) {
+			t.Fatalf("text %q is not the start of %q", text, whole.String())
 		}
 	})
 }

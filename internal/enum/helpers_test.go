@@ -19,10 +19,11 @@ import (
 
 // call is one thing the fake prober was asked.
 type call struct {
-	kind string // "resolve", "banner" or "handshake"
-	host string
-	port int
-	opts transport.HandshakeOptions // what a handshake was asked to offer
+	kind   string // "resolve", "banner", "handshake" or "page"
+	host   string
+	port   int
+	opts   transport.HandshakeOptions // what a handshake was asked to offer
+	secure bool                       // whether a page was asked for over TLS
 }
 
 // fakeProber stands in for the transport's prober. It answers from functions a
@@ -38,6 +39,9 @@ type fakeProber struct {
 	// handshake answers a handshake. Nil means the default: the server is not a
 	// TLS server and ends the handshake.
 	handshake func(ctx context.Context, host string, port int) (*transport.Handshake, error)
+	// page answers a request for a front page. Nil means the default: nothing
+	// accepts a connection.
+	page func(ctx context.Context, host string, port int, secure bool) (*transport.Page, error)
 	// enter runs at the start of every call, before it answers, so a test can hold
 	// a call open or end the context at a chosen moment.
 	enter func(c call)
@@ -90,6 +94,16 @@ func (f *fakeProber) Handshake(ctx context.Context, host string, port int, opts 
 		return f.handshake(ctx, host, port)
 	}
 	return nil, errNotTLS
+}
+
+var errNoConnection = fmt.Errorf("%w: %w", transport.ErrNoConnection, errConnRefused)
+
+func (f *fakeProber) Page(ctx context.Context, host string, port int, secure bool) (*transport.Page, error) {
+	defer f.begin(call{kind: "page", host: host, port: port, secure: secure})()
+	if f.page != nil {
+		return f.page(ctx, host, port, secure)
+	}
+	return nil, errNoConnection
 }
 
 // accepts is a banner function for a server that accepts connections on the

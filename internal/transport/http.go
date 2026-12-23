@@ -69,10 +69,14 @@ type Client struct {
 	// and nil for every other client. It fixes the one request the client may
 	// make and the host it may connect to.
 	source *sourceBinding
+	// web is set for the client a prober asks for a front page with, and nil for
+	// every other client. It fixes the shape of the one request the client may
+	// make, and the client never follows a redirect and never reads a body.
+	web *webBinding
 }
 
-func newClient(l *Layer, c Check, src *sourceBinding) *Client {
-	cl := &Client{layer: l, check: c, source: src}
+func newClient(l *Layer, c Check, src *sourceBinding, web *webBinding) *Client {
+	cl := &Client{layer: l, check: c, source: src, web: web}
 	cl.http = &http.Client{
 		Transport:     &enforcer{client: cl, inner: l.newTransport(&dialer{layer: l, check: c, source: src})},
 		CheckRedirect: cl.checkRedirect,
@@ -115,13 +119,26 @@ func (c *Client) Head(ctx context.Context, rawURL string) (*Response, error) {
 // Do makes the request and reads the response. A request the engine refuses
 // returns an error wrapping ErrRefused and nothing is sent.
 func (c *Client) Do(ctx context.Context, r Request) (*Response, error) {
+	if c.web != nil {
+		// A front page is one round trip under the whole-request budget. It does not
+		// go through http.Client, whose redirect handling reads a Location before it
+		// asks whether to follow it, so a server with an odd one would lose its page.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.layer.timeouts.Request.D())
+		defer cancel()
+	}
 	req, err := c.newRequest(ctx, r)
 	if err != nil {
 		return nil, err
 	}
 	// The enforcer is the client's transport and decides every request before
 	// it is sent, including each redirect.
-	resp, err := c.http.Do(req)
+	var resp *http.Response
+	if c.web != nil {
+		resp, err = c.http.Transport.RoundTrip(req)
+	} else {
+		resp, err = c.http.Do(req)
+	}
 	if resp != nil {
 		// A failed redirect check returns both a response and an error.
 		defer func() { _ = resp.Body.Close() }()
@@ -129,9 +146,18 @@ func (c *Client) Do(ctx context.Context, r Request) (*Response, error) {
 	if err != nil {
 		return nil, c.fail(req, err)
 	}
-	body, truncated, err := readCapped(resp.Body, c.layer.http.MaxBodyBytes)
-	if err != nil {
-		return nil, c.fail(req, err)
+	var (
+		body      []byte
+		truncated bool
+	)
+	if c.web == nil {
+		// A front page is read for what the server says about itself in the header
+		// block. Its body is never read: the connection is closed behind the
+		// response, and whatever the server was going to send is not pulled in.
+		body, truncated, err = readCapped(resp.Body, c.layer.http.MaxBodyBytes)
+		if err != nil {
+			return nil, c.fail(req, err)
+		}
 	}
 	final := *req.URL
 	if resp.Request != nil && resp.Request.URL != nil {
@@ -182,10 +208,10 @@ func (c *Client) newRequest(ctx context.Context, r Request) (*http.Request, erro
 // checkRedirect applies the redirect limit from the settings. Whether the
 // next hop may be contacted is decided by the enforcer when it is sent.
 func (c *Client) checkRedirect(_ *http.Request, via []*http.Request) error {
-	if c.source != nil {
-		// A source is asked one fixed question at one host. Where it points the
-		// client next is its own choice, so the redirect itself is handed back
-		// and nothing more is requested.
+	if c.source != nil || c.web != nil {
+		// A source is asked one fixed question at one host, and a front page is
+		// asked for once. Where a server points the client next is its own choice,
+		// so the redirect itself is handed back and nothing more is requested.
 		return http.ErrUseLastResponse
 	}
 	max := c.layer.http.MaxRedirects
@@ -244,9 +270,10 @@ func (e *enforcer) RoundTrip(req *http.Request) (*http.Response, error) {
 	out.Header = e.client.outgoingHeader(req.Header)
 
 	c := e.client
-	if b := c.source; b != nil {
-		// A source client sends the one request its binding allows, and a request
-		// that is anything else stops here, before it takes a slot or is decided.
+	if b := c.admission(); b != nil {
+		// A source client sends the one request its binding allows, and a front
+		// page client one of a fixed shape. A request that is anything else stops
+		// here, before it takes a slot or is decided.
 		if err := b.admit(out); err != nil {
 			return nil, err
 		}
@@ -269,6 +296,27 @@ func (e *enforcer) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, refusal(err)
 	}
 	return e.inner.RoundTrip(out)
+}
+
+// binding is the fixed shape a client's requests must have. A client with none
+// sends what the caller asked for (within the rules every client keeps); a
+// client with one sends only a request its binding admits.
+type binding interface {
+	// admit refuses a request that is not one the binding allows. It only ever
+	// refuses: passing it permits nothing, as the engine still has to agree.
+	admit(out *http.Request) error
+}
+
+// admission is the client's binding, or nil when it has none. It is written out
+// so that a nil *sourceBinding is never mistaken for a binding.
+func (c *Client) admission() binding {
+	switch {
+	case c.source != nil:
+		return c.source
+	case c.web != nil:
+		return c.web
+	}
+	return nil
 }
 
 // decide asks the engine whether the request may be sent, and the engine

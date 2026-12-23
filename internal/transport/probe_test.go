@@ -301,6 +301,16 @@ var probeKinds = []probeKind{
 		_, err := p.Handshake(ctx, host, port, HandshakeOptions{})
 		return err
 	}},
+	// A front page is asked for over the HTTP client, behind its own binding, and
+	// has to be refused in every case the raw doors are.
+	{"page", func(p *Prober, ctx context.Context, host string, port int) error {
+		_, err := p.Page(ctx, host, port, false)
+		return err
+	}},
+	{"page over TLS", func(p *Prober, ctx context.Context, host string, port int) error {
+		_, err := p.Page(ctx, host, port, true)
+		return err
+	}},
 }
 
 func eachKind(t *testing.T, f func(t *testing.T, k probeKind)) {
@@ -535,6 +545,7 @@ func TestTheProbePortsAreTheSettingsPortLists(t *testing.T) {
 	s.Checks.ExposedPorts = []int{3306, 443}
 	s.Enum.LivenessPorts = []int{443} // 80 is no longer one of the ports
 	s.Enum.ServicePorts = []int{22, 443}
+	s.Enum.HTTPSPorts, s.Enum.HTTPPorts = []int{443}, nil
 	e := newEnv(t, loopbackScope, authz.TierActiveSafe)
 	l, err := New(Config{Engine: e.engine, Settings: s})
 	if err != nil {
@@ -557,6 +568,7 @@ func TestTheProbePortsAreTheSettingsPortLists(t *testing.T) {
 	s.Checks.Ports, s.Checks.ExposedPorts = nil, nil
 	s.Enum.LivenessPorts = nil // and with it, nothing to check for liveness either
 	s.Enum.ServicePorts = nil  // or for its services
+	s.Enum.HTTPSPorts = nil    // or for its web pages
 	l, err = New(Config{Engine: e.engine, Settings: s})
 	if err != nil {
 		t.Fatal(err)
