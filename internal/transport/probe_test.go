@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1075,5 +1076,63 @@ func TestTheOptionsOnlyChangeWhatIsOfferedNotWhereItGoes(t *testing.T) {
 	wantRefused(t, err, authz.ErrOutOfScope)
 	if srv.accepted.Load() != 0 {
 		t.Fatal("naming an in-scope server name made an out-of-scope host reachable")
+	}
+}
+
+func TestAProberSaysWhatItWasBoundTo(t *testing.T) {
+	e := newEnv(t, []string{"www.example.com"}, authz.TierIntrusive)
+	approval := &authz.Approval{RunID: "run-9", ApprovedBy: "op", At: testNow}
+	p, err := e.layer.Prober(Check{WarrantID: "w-1", RunID: "run-9", Tier: authz.TierIntrusive, Approval: approval})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := p.Binding(), (Binding{WarrantID: "w-1", RunID: "run-9", Tier: authz.TierIntrusive}); got != want {
+		t.Errorf("binding = %+v, want %+v", got, want)
+	}
+
+	// What the caller keeps a hold of cannot change it, and the approval is not
+	// part of what a prober reports.
+	approval.RunID = "run-other"
+	if got := p.Binding(); got.RunID != "run-9" {
+		t.Errorf("binding changed to %+v", got)
+	}
+	var fields []string
+	typ := reflect.TypeFor[Binding]()
+	for i := range typ.NumField() {
+		fields = append(fields, typ.Field(i).Name)
+	}
+	if got := strings.Join(fields, ","); got != "WarrantID,RunID,Tier" {
+		t.Errorf("a binding holds %s, want the warrant, the run and the tier and nothing that grants anything", got)
+	}
+}
+
+func TestEveryDoorWritesItsRecordUnderTheExportedAction(t *testing.T) {
+	// A refused call is recorded under its door's action like an allowed one, so
+	// asking for a host the warrant does not cover is enough to see the label.
+	e := newEnv(t, []string{"www.example.com"}, authz.TierActiveSafe)
+	p := e.prober(authz.TierActiveSafe)
+	ctx := t.Context()
+	const other = "www.example.org"
+	_, resolveErr := p.Resolve(ctx, other)
+	_, bannerErr := p.Banner(ctx, other, 443)
+	_, shakeErr := p.Handshake(ctx, other, 443, HandshakeOptions{})
+	_, pageErr := p.Page(ctx, other, 443, true)
+	for name, err := range map[string]error{"resolve": resolveErr, "banner": bannerErr, "handshake": shakeErr, "page": pageErr} {
+		if !errors.Is(err, ErrRefused) {
+			t.Fatalf("%s: err = %v, want a refusal", name, err)
+		}
+	}
+
+	var got []string
+	for _, r := range e.records() {
+		got = append(got, r.Entry.Action+"/"+r.Entry.Outcome)
+	}
+	want := []string{ActionResolve + "/refused", ActionBanner + "/refused", ActionHandshake + "/refused", ActionGet + "/refused"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("records = %v, want %v", got, want)
+	}
+	// The labels are the ones the documentation and the acceptance tests use.
+	if strings.Join(want, ",") != "dns-resolve/refused,tcp-banner/refused,tls-handshake/refused,http-get/refused" {
+		t.Errorf("the exported actions changed: %v", want)
 	}
 }
