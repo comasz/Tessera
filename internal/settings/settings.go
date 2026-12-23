@@ -204,9 +204,10 @@ type EnumSettings struct {
 	// names a passive source found, in name order; names past the cap are left
 	// unchecked and counted. A service run takes the names found live, in the same
 	// order, up to the same cap. Every name costs one lookup and at most one
-	// connection attempt for each of LivenessPorts in a liveness run, and in a
-	// service run at most two for each of ServicePorts, so the cap bounds what one
-	// run does to the network.
+	// connection attempt for each of LivenessPorts in a liveness run, in a service
+	// run at most two for each of ServicePorts, and in a web run one request for
+	// each of HTTPSPorts and HTTPPorts, so the cap bounds what one run does to the
+	// network.
 	MaxHosts int `json:"max_hosts"`
 	// Concurrency is how many names are checked at the same time (default 4,
 	// between 1 and 32). A silent server holds its slot until tcp.banner_timeout

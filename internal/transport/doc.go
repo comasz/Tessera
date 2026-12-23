@@ -47,6 +47,15 @@
 //   - What a server sends is bounded in size and time by the settings, and a
 //     certificate that does not verify is still returned, with the reason.
 //
+// The same Prober asks a web server for its front page, through Page: one GET of
+// the path /, over TLS or not, on a port the settings list. The caller names a
+// host, a port and the scheme, and nothing of the request itself. It goes through
+// the HTTP client's own enforcer, so it is rate limited, decided, recorded and
+// address-checked like any other request, but through a client that admits only
+// that one shape of request, never follows a redirect (it reports where one
+// points), never reads a body, and reads an https answer only over a certificate
+// that verifies.
+//
 // A passive check can still ask a third party about a domain, through Sources.
 // The caller names a warrant, a run and the domain, and picks one of the servers
 // the settings list (discovery.sources) by name; it never supplies a URL. The
