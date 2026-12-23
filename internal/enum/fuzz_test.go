@@ -1,15 +1,20 @@
 package enum
 
 import (
+	"context"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/comasz/tessera/internal/authz"
 	"github.com/comasz/tessera/internal/discovery"
 	"github.com/comasz/tessera/internal/transport"
 )
@@ -267,6 +272,110 @@ func FuzzHeaderTextIsBoundedAndStable(f *testing.F) {
 		}
 		if !strings.HasPrefix(whole.String(), text) {
 			t.Fatalf("text %q is not the start of %q", text, whole.String())
+		}
+	})
+}
+
+// FuzzARunThatKeepsTheRecordContractAlwaysAgreesWithTheLog gives every call a
+// way to end, picked from the bytes it is given, over every door and with names
+// running side by side, while the stand-in for the transport writes the records
+// the transport writes for that ending. Whatever the mix, the run's accounting
+// must find the log and the run in agreement, and the record must be in order:
+// a step after one that ended the run did not run, and the log's count for the
+// run is what the run says it is.
+func FuzzARunThatKeepsTheRecordContractAlwaysAgreesWithTheLog(f *testing.F) {
+	for _, seed := range [][]byte{
+		{0}, {1}, {2, 3}, {0, 0, 0, 1, 2, 3, 4, 5}, {6}, {0, 0, 7}, {5, 5, 5, 5, 0, 0, 0}, {8, 0, 8, 0}, {0, 1, 2, 3, 4, 5, 6, 7, 8},
+	} {
+		f.Add(seed, uint8(3), uint8(1))
+	}
+	f.Fuzz(func(t *testing.T, outcomes []byte, names, workers uint8) {
+		if len(outcomes) == 0 {
+			outcomes = []byte{0}
+		}
+		var list []string
+		for i := range int(names%6) + 1 {
+			list = append(list, "h"+string(rune('a'+i))+".example.com")
+		}
+		e := newRunEnv(t)
+		var n atomic.Int64
+		next := func() byte { return outcomes[int(n.Add(1)-1)%len(outcomes)] % 9 }
+		// pick turns a byte into how one call ends, for any door.
+		pick := func(b byte, ok func() error) error {
+			switch b {
+			case 0:
+				return ok()
+			case 1:
+				return errConnRefused
+			case 2:
+				return fmt.Errorf("slot: %w", transport.ErrRateLimited)
+			case 3:
+				return fmt.Errorf("%w: not built", transport.ErrInvalidRequest)
+			case 4:
+				return refusal(authz.ErrOutOfScope)
+			case 5:
+				return refusal(authz.ErrAddressNotPermitted)
+			case 6:
+				return refusal(authz.ErrNotActive)
+			case 7:
+				return refusal(authz.ErrAuditWrite)
+			}
+			return errNoConnection
+		}
+		e.p.resolve = func(_ context.Context, host string) (*transport.Resolution, error) {
+			if err := pick(next(), func() error { return nil }); err != nil {
+				return nil, err
+			}
+			return &transport.Resolution{Host: host, Addrs: []netip.Addr{docAddr}}, nil
+		}
+		e.p.banner = func(_ context.Context, _ string, port int) (*transport.Banner, error) {
+			if err := pick(next(), func() error { return nil }); err != nil {
+				return nil, err
+			}
+			return &transport.Banner{Addr: docAddr, Port: uint16(port)}, nil //nolint:gosec // test ports are small
+		}
+		e.p.handshake = func(_ context.Context, _ string, _ int) (*transport.Handshake, error) {
+			if err := pick(next(), func() error { return errNotTLS }); err != nil {
+				return nil, err
+			}
+			return nil, errNotTLS
+		}
+		e.p.page = func(_ context.Context, _ string, port int, secure bool) (*transport.Page, error) {
+			if err := pick(next(), func() error { return nil }); err != nil {
+				return nil, err
+			}
+			pg := ok(nil)
+			pg.Port, pg.Secure = port, secure
+			return pg, nil
+		}
+
+		cfg := runCfg()
+		w := int(workers%3) + 1
+		cfg.Liveness.Concurrency, cfg.Services.Concurrency, cfg.Web.Concurrency = w, w, w
+		run, err := e.enumerate(t.Context(), planOf(list...), cfg)
+		if errors.Is(err, ErrAuditMismatch) || !run.Consistent() {
+			t.Fatalf("outcomes %v over %d names and %d workers: the log and the run disagree: %v (%v)", outcomes, len(list), w, err, run.AuditProblems())
+		}
+		if got := len(e.sink.Records()); run.Records != got || run.Unattributed != 0 {
+			t.Fatalf("the run says %d records (%d unattributed), the log holds %d", run.Records, run.Unattributed, got)
+		}
+		steps := []StepInfo{run.Liveness.StepInfo, run.Services.StepInfo, run.Web.StepInfo}
+		ended := false
+		for _, s := range steps {
+			switch {
+			case ended && s.State != StepNotRun:
+				t.Fatalf("step %s is %s after a step ended the run", s.Name, s.State)
+			case s.State == StepStopped:
+				ended = true
+			case s.State == StepOff || s.State == StepNotRun && !ended:
+				t.Fatalf("step %s is %s in a run with every step on and none ended", s.Name, s.State)
+			}
+		}
+		if ended != (run.State != RunComplete) || (run.State != RunComplete) != (err != nil) {
+			t.Fatalf("run state %s, error %v, and a step ending the run (%v) do not match", run.State, err, ended)
+		}
+		if err := authz.VerifyChain(e.sink.Records()); err != nil {
+			t.Fatal(err)
 		}
 	})
 }
