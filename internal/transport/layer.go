@@ -149,7 +149,7 @@ func (l *Layer) Client(c Check) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newClient(l, c, nil), nil
+	return newClient(l, c, nil, nil), nil
 }
 
 // bind checks that a check can contact a target at all and returns a private

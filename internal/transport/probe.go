@@ -39,6 +39,10 @@ type Prober struct {
 	layer  *Layer
 	check  Check
 	dialer *dialer
+	// web asks for front pages. It is the ordinary HTTP client with a binding that
+	// admits one fixed shape of request, so a page is rate limited, decided,
+	// recorded and address-checked by the code every HTTP request goes through.
+	web *Client
 }
 
 // Prober returns a prober bound to the check. As with Client, the binding is
@@ -48,7 +52,10 @@ func (l *Layer) Prober(c Check) (*Prober, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Prober{layer: l, check: c, dialer: &dialer{layer: l, check: c}}, nil
+	return &Prober{
+		layer: l, check: c, dialer: &dialer{layer: l, check: c},
+		web: newClient(l, c, nil, &webBinding{ports: l.ports}),
+	}, nil
 }
 
 // probePorts is the set of ports a probe may connect to: the common ports and

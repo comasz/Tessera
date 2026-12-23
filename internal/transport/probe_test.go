@@ -301,6 +301,16 @@ var probeKinds = []probeKind{
 		_, err := p.Handshake(ctx, host, port, HandshakeOptions{})
 		return err
 	}},
+	// A front page is asked for over the HTTP client, behind its own binding, and
+	// has to be refused in every case the raw doors are.
+	{"page", func(p *Prober, ctx context.Context, host string, port int) error {
+		_, err := p.Page(ctx, host, port, false)
+		return err
+	}},
+	{"page over TLS", func(p *Prober, ctx context.Context, host string, port int) error {
+		_, err := p.Page(ctx, host, port, true)
+		return err
+	}},
 }
 
 func eachKind(t *testing.T, f func(t *testing.T, k probeKind)) {
