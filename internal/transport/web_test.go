@@ -278,6 +278,107 @@ func TestTheBodyOfAPageIsNeverRead(t *testing.T) {
 	}
 }
 
+func TestWhyAPageFailedIsToldApartByTheError(t *testing.T) {
+	dialFailed := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	readFailed := &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}
+	notFound := &net.DNSError{Err: "no such host", Name: "gone.example.com", IsNotFound: true}
+	serverFailure := &net.DNSError{Err: "server misbehaving", Name: "a.example.com", IsTemporary: true}
+	for _, c := range []struct {
+		name string
+		err  error
+		// the sentinels the result must carry, and the ones it must not
+		is, isNot []error
+	}{
+		{"a dial that failed", fmt.Errorf("GET http://a/: %w", errors.Join(dialFailed)), []error{ErrNoConnection}, []error{ErrRefused, ErrNoSuchHost, ErrRateLimited}},
+		{"a dial that failed among others", errors.Join(dialFailed, dialFailed), []error{ErrNoConnection}, []error{ErrRefused}},
+		{"a read that failed", readFailed, nil, []error{ErrNoConnection, ErrRefused}},
+		{"a name with no address", fmt.Errorf("could not look up gone.example.com: %w", notFound), []error{ErrNoSuchHost}, []error{ErrNoConnection, ErrRefused}},
+		{"a resolver that failed", fmt.Errorf("could not look up a.example.com: %w", serverFailure), nil, []error{ErrNoSuchHost, ErrNoConnection, ErrRefused}},
+		// A refusal at the socket comes back inside the dial's own error, and it is a
+		// refusal, not a port nobody accepts on.
+		{"a refusal at the socket", errors.Join(&net.OpError{Op: "dial", Net: "tcp", Err: refusal(authz.ErrNotActive)}), []error{ErrRefused, authz.ErrNotActive}, []error{ErrNoConnection}},
+		{"a refusal beside a failed dial", errors.Join(dialFailed, &net.OpError{Op: "dial", Err: refusal(authz.ErrOutOfScope)}), []error{ErrRefused}, []error{ErrNoConnection}},
+		// An address held back by the rate limit says more than another that refused.
+		{"a rate limit beside a failed dial", errors.Join(ErrRateLimited, dialFailed), []error{ErrRateLimited}, []error{ErrNoConnection, ErrRefused}},
+		{"a request the layer would not build", fmt.Errorf("%w: no", ErrInvalidRequest), []error{ErrInvalidRequest}, []error{ErrNoConnection}},
+	} {
+		got := pageError("a.example.com", c.err)
+		for _, want := range c.is {
+			if !errors.Is(got, want) {
+				t.Errorf("%s: %v does not say %v", c.name, got, want)
+			}
+		}
+		for _, not := range c.isNot {
+			if errors.Is(got, not) {
+				t.Errorf("%s: %v says %v", c.name, got, not)
+			}
+		}
+	}
+}
+
+func TestAPageStoppedAtTheSocketIsARefusalAndNotAClosedPort(t *testing.T) {
+	// The request is decided and its address checked before it queues on the
+	// address; a warrant that ends meanwhile still stops it at the socket. What
+	// comes back from the dial holds the refusal, and has to be told as one.
+	e := newEnv(t, []string{"a.example.com", "b.example.com", "127.0.0.1"}, authz.TierActiveSafe,
+		withSettings(func(s *settings.Settings) { s.RateLimit = addrRates(100, 100, 1, 1) }),
+		withDNS(map[string]string{"a.example.com": "127.0.0.1", "b.example.com": "127.0.0.1"}))
+	var mu sync.Mutex
+	now := testNow
+	e.layer.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	e.clock.onSleep = func() {
+		if len(longSleeps(e.clock)) == 0 {
+			return // the global ceiling's own wait, not the address's
+		}
+		mu.Lock()
+		now = windowEnd.Add(time.Minute)
+		mu.Unlock()
+	}
+	srv, port := e.servePage(func(http.ResponseWriter, *http.Request) {})
+	p := e.prober(authz.TierActiveSafe)
+	if _, err := p.Page(t.Context(), "a.example.com", port, false); err != nil {
+		t.Fatal(err)
+	}
+	_, err := p.Page(t.Context(), "b.example.com", port, false) // waits, and the window closes meanwhile
+	wantRefused(t, err, authz.ErrNotActive)
+	if errors.Is(err, ErrNoConnection) {
+		t.Errorf("a refusal at the socket was told as a port nobody accepts on: %v", err)
+	}
+	if srv.Hits() != 1 {
+		t.Fatal("a page that queued past the end of the warrant was requested")
+	}
+	recs := e.records()
+	if last := recs[len(recs)-1].Entry; last.Action != authz.ActionDNSRecheck || last.Outcome != authz.OutcomeRefused {
+		t.Fatalf("last record %+v, want the refused address check", last)
+	}
+}
+
+func TestAServerThatNeverAnswersIsCutOffAtTheRequestTimeout(t *testing.T) {
+	// A page does not go through http.Client, which is where the whole-request
+	// budget of the other doors lives, so the budget has to be applied by the door.
+	// This server accepts the request and says nothing.
+	e := newPageEnv(t, withSettings(func(s *settings.Settings) { s.Timeouts.Request = settings.Duration(300 * time.Millisecond) }))
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	srv, port := e.servePage(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	start := time.Now()
+	_, err := e.prober(authz.TierActiveSafe).Page(t.Context(), "app.example.com", port, false)
+	if err == nil || errors.Is(err, ErrNoConnection) || errors.Is(err, ErrRefused) {
+		t.Fatalf("err = %v, want an ordinary timeout", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("the request took %v with a budget of 300ms", took)
+	}
+	if srv.Hits() != 1 {
+		t.Errorf("%d requests reached the server", srv.Hits())
+	}
+}
+
 func TestNoCookieIsKeptFromOnePageToTheNext(t *testing.T) {
 	e := newPageEnv(t)
 	var mu sync.Mutex
@@ -397,6 +498,12 @@ func TestARedirectOfAnyShapeIsReadWithoutPanicking(t *testing.T) {
 	}
 	if r := redirectOf(&Response{StatusCode: 302, Header: http.Header{"Location": {"/x"}}}); r == nil || r.Readable {
 		t.Errorf("no URL to read against: %+v", r)
+	}
+	// A relative address read against a URL with no scheme has no scheme either, and
+	// there is nothing to say about where that points.
+	noScheme := &url.URL{Host: "app.example.com", Path: "/"}
+	if r := redirectOf(&Response{StatusCode: 302, URL: noScheme, Header: http.Header{"Location": {"/x"}}}); r == nil || r.Readable || r.Scheme != "" || r.Path != "" {
+		t.Errorf("a target with no scheme was reported as readable: %+v", r)
 	}
 }
 
@@ -520,31 +627,32 @@ func TestAFrontPageClientAdmitsOnlyAGetOfTheRootOnAListedPort(t *testing.T) {
 		return &http.Request{Method: method, URL: u, Header: http.Header{}}
 	}
 	for rawURL, ok := range map[string]bool{
-		"http://app.example.com/":           true,
-		"https://app.example.com/":          true,
-		"http://app.example.com:8080/":      true,
-		"https://app.example.com:80/":       true,
-		"http://192.0.2.1/":                 true,
-		"http://[2001:db8::1]:8080/":        true,
-		"http://App.Example.COM./":          true,
-		"http://app.example.com":            false, // no path at all is not the root as written
-		"http://app.example.com/admin":      false,
-		"http://app.example.com//":          false,
-		"http://app.example.com/%2e":        false,
-		"http://app.example.com/?":          false,
-		"http://app.example.com/?a=b":       false,
-		"http://app.example.com/#f":         false,
-		"http://app.example.com:8081/":      false,
-		"http://app.example.com:0/":         false,
-		"ftp://app.example.com/":            false,
-		"gopher://app.example.com:80/":      false,
-		"http://127.1/":                     false,
-		"http://0x7f.1/":                    false,
-		"http://app.example.com.:80/x":      false,
-		"https://app.example.com:99999/":    false,
-		"http://[fe80::1%25eth0]/":          false,
-		"http://":                           false,
-		"http://app.example.com:8080/%2F..": false,
+		"http://app.example.com/":                      true,
+		"https://app.example.com/":                     true,
+		"http://app.example.com:8080/":                 true,
+		"https://app.example.com:80/":                  true,
+		"http://192.0.2.1/":                            true,
+		"http://[2001:db8::1]:8080/":                   true,
+		"http://App.Example.COM./":                     true,
+		"http://app.example.com":                       false, // no path at all is not the root as written
+		"http://app.example.com/admin":                 false,
+		"http://app.example.com//":                     false,
+		"http://app.example.com/%2e":                   false,
+		"http://app.example.com/?":                     false,
+		"http://app.example.com/?a=b":                  false,
+		"http://app.example.com/#f":                    false,
+		"http://app.example.com:8081/":                 false,
+		"http://app.example.com:0/":                    false,
+		"ftp://app.example.com/":                       false,
+		"gopher://app.example.com:80/":                 false,
+		"http://127.1/":                                false,
+		"http://0x7f.1/":                               false,
+		"http://app.example.com.:80/x":                 false,
+		"https://app.example.com:99999/":               false,
+		"http://app.example.com:99999999999999999999/": false, // too big for a number: not 80, not anything
+		"http://[fe80::1%25eth0]/":                     false,
+		"http://":                                      false,
+		"http://app.example.com:8080/%2F..":            false,
 	} {
 		if err := b.admit(req(http.MethodGet, rawURL)); (err == nil) != ok {
 			t.Errorf("GET %s: admit = %v, want admitted %v", rawURL, err, ok)

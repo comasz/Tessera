@@ -518,7 +518,7 @@ const (
 
 // headerText joins the values of one header into cleaned text of at most limit
 // characters. Each value is cleaned on its own, so one value cannot swallow the
-// separator of the next, and the work stops once the limit is passed.
+// separator of the next.
 func headerText(values []string, limit int) (text string, cut bool) {
 	var b strings.Builder
 	for _, v := range values {
@@ -529,9 +529,6 @@ func headerText(values []string, limit int) (text string, cut bool) {
 				b.WriteString(", ")
 			}
 			b.WriteString(t)
-		}
-		if b.Len() > limit {
-			break
 		}
 	}
 	text = b.String()

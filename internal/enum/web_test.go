@@ -183,6 +183,33 @@ func TestTheListOfKeptHeadersIsFixedAndHoldsNothingThatCarriesASecret(t *testing
 	}
 }
 
+func TestAJoinedHeaderIsCutWithoutALeftOverSeparator(t *testing.T) {
+	for _, c := range []struct {
+		values []string
+		limit  int
+		want   string
+		cut    bool
+	}{
+		// The cut lands on the comma, and on the blank after it.
+		{[]string{strings.Repeat("a", 199), "b"}, 200, strings.Repeat("a", 199), true},
+		{[]string{strings.Repeat("a", 198), "b"}, 200, strings.Repeat("a", 198), true},
+		{[]string{strings.Repeat("a", 197), "b"}, 200, strings.Repeat("a", 197) + ", b", false},
+		{[]string{"a", "b", "c"}, 4, "a, b", true},
+		{[]string{"a", "b"}, 4, "a, b", false},
+		{nil, 10, "", false},
+		{[]string{"", ""}, 10, "", false},
+	} {
+		got, cut := headerText(c.values, c.limit)
+		if got != c.want || cut != c.cut {
+			t.Errorf("headerText(%d values, %d) = %q cut %v, want %q cut %v", len(c.values), c.limit, got, cut, c.want, c.cut)
+		}
+	}
+	// A value cut on its own says so even when the join then fits.
+	if got, cut := headerText([]string{strings.Repeat("a", 50)}, 10); got != strings.Repeat("a", 10) || !cut {
+		t.Errorf("a value past the limit = %q cut %v", got, cut)
+	}
+}
+
 func TestAHeaderIsCleanedBoundedAndCounted(t *testing.T) {
 	bidi := string(rune(0x202e))
 	long := strings.Repeat("a", 5000)
@@ -310,6 +337,12 @@ func TestARedirectIsSummarisedWithoutAQueryACredentialOrAnythingBeyondTheLimits(
 			RedirectFact{Status: 301, Readable: true, Scheme: "javascript"}},
 		{"odd bytes", "a.example.com", transport.Redirect{Status: 301, Readable: true, Scheme: "ht\x00tp", Host: "ev\x1bil.example.net", Port: 70000, Path: "/a\x00b"},
 			RedirectFact{Status: 301, Readable: true, Scheme: "ht.tp", Host: "ev.il.example.net", Path: "/a.b"}},
+		{"the highest port", "a.example.com", transport.Redirect{Status: 301, Readable: true, Scheme: "http", Host: "a.example.com", Port: 65535, Path: "/"},
+			RedirectFact{Status: 301, Readable: true, Scheme: "http", Host: "a.example.com", Port: 65535, Path: "/", SameName: true}},
+		{"one past the highest port", "a.example.com", transport.Redirect{Status: 301, Readable: true, Scheme: "http", Host: "a.example.com", Port: 65536, Path: "/"},
+			RedirectFact{Status: 301, Readable: true, Scheme: "http", Host: "a.example.com", Path: "/", SameName: true}},
+		{"a scheme and a host past their limits", "a.example.com", transport.Redirect{Status: 301, Readable: true, Scheme: strings.Repeat("s", 100), Host: strings.Repeat("h", 300), Port: 80, Path: "/"},
+			RedirectFact{Status: 301, Readable: true, Scheme: strings.Repeat("s", maxSchemeText), Host: strings.Repeat("h", maxNameText), Port: 80, Path: "/"}},
 		{"unreadable, with leftovers", "a.example.com", transport.Redirect{Status: 302, Scheme: "https", Host: "a.example.com", Port: 443, Path: "/x"},
 			RedirectFact{Status: 302}},
 		{"a name that is not a name", "a.example.com", transport.Redirect{Status: 301, Readable: true, Scheme: "https", Host: "a b", Port: 443, Path: "/"},
@@ -481,8 +514,16 @@ func TestACancelledRunReturnsWhatItHasAndSaysWhatItDidNotReach(t *testing.T) {
 	if n := len(f.kinds("page")); n != 3 {
 		t.Errorf("%d pages asked after the context ended", n)
 	}
-	if webHost(t, res, "c.example.com").CheckedAt != (time.Time{}) {
-		t.Error("a name that was never reached has a time")
+	// b was being asked when the context ended: its first page was cut off, which is
+	// not an answer, a failure or a time. c was never started.
+	b := webHost(t, res, "b.example.com")
+	if e := endpoint(t, b, 443); e.State != WebNotChecked || e.Why != whyStopped || e.Page != nil {
+		t.Errorf("b:443 = %+v", e)
+	}
+	for _, name := range []string{"b.example.com", "c.example.com"} {
+		if got := webHost(t, res, name).CheckedAt; !got.IsZero() {
+			t.Errorf("%s has the time %v though no endpoint was reached", name, got)
+		}
 	}
 }
 
