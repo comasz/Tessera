@@ -489,6 +489,9 @@ func (l *ledger) answered(ctx context.Context, d door, err error) {
 	}
 }
 
+// counts is what the ledger has counted. The steps have all returned by the time
+// it is read, which orders it after every ask; the lock keeps a read while asks
+// are still in flight safe too.
 func (l *ledger) counts() ledgerCounts {
 	l.mu.Lock()
 	defer l.mu.Unlock()

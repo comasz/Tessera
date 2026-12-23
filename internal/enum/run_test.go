@@ -805,7 +805,9 @@ func TestARecordTheStepNeverAskedForIsAMismatch(t *testing.T) {
 		if !strings.Contains(p, "never asks for") {
 			t.Errorf("problems = %s", p)
 		}
-		if strings.ContainsAny(p, "\x1b\n\r") || len(p) > 1200 {
+		// The log keeps at most 512 bytes of an action. The problem keeps the
+		// first 300 characters of it, cleaned, inside a sentence of its own.
+		if strings.ContainsAny(p, "\x1b\n\r") || len(p) > 450 {
 			t.Errorf("a record's action reached a problem uncleaned or unbounded: %d bytes", len(p))
 		}
 	})
@@ -945,6 +947,7 @@ func TestTheLedgerSortsAnEndingIntoWhatCanLeaveNoRecord(t *testing.T) {
 		refused bool
 	}{
 		{"success", t.Context(), nil, false, false},
+		{"a success after the context ended", cancelled, nil, false, false},
 		{"the rate limit", t.Context(), fmt.Errorf("x: %w", transport.ErrRateLimited), true, false},
 		{"a request not built", t.Context(), fmt.Errorf("x: %w", transport.ErrInvalidRequest), true, false},
 		{"a record not kept", t.Context(), refusal(authz.ErrAuditWrite), true, true},
@@ -1187,5 +1190,60 @@ func TestEveryDefaultStepIsOnAndTheStepsAreNamedForTheSettingsThatSwitchThemOff(
 	}
 	if err := cfg.validate(); err != nil {
 		t.Errorf("a configuration with every step off is refused: %v", err)
+	}
+}
+
+func TestTheTimesOfARunAreKeptInUTCWhateverTheClockSays(t *testing.T) {
+	zone := time.FixedZone("east", 5*60*60)
+	local := time.Date(2026, 1, 10, 15, 0, 0, 0, zone) // 10:00 UTC
+	e := newRunEnv(t).aSite()
+	cfg := runCfg()
+	cfg.Now = func() time.Time { return local }
+	cfg.Liveness.Now, cfg.Services.Now, cfg.Web.Now = nil, nil, nil
+	run, err := e.enumerate(t.Context(), planOf("a.example.com"), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, ts := range map[string]time.Time{
+		"run start": run.StartedAt, "run end": run.EndedAt,
+		"liveness start": run.Liveness.StartedAt, "liveness end": run.Liveness.EndedAt,
+		"services start": run.Services.StartedAt, "services end": run.Services.EndedAt,
+		"web start": run.Web.StartedAt, "web end": run.Web.EndedAt,
+		"host checked": run.Liveness.Result.Hosts[0].CheckedAt,
+	} {
+		if ts.Location() != time.UTC || !ts.Equal(fixedNow) {
+			t.Errorf("%s = %v, want 10:00 in UTC", name, ts)
+		}
+	}
+}
+
+func TestTheLedgerNotesAnAskTurnedAwayAtTheDoorItWasMadeAt(t *testing.T) {
+	away := fmt.Errorf("slot: %w", transport.ErrRateLimited)
+	fp := &fakeProber{
+		resolve:   func(context.Context, string) (*transport.Resolution, error) { return nil, away },
+		banner:    func(context.Context, string, int) (*transport.Banner, error) { return nil, away },
+		handshake: func(context.Context, string, int) (*transport.Handshake, error) { return nil, away },
+		page:      func(context.Context, string, int, bool) (*transport.Page, error) { return nil, away },
+	}
+	l := &ledger{p: fp}
+	ctx := t.Context()
+	steps := []struct {
+		name string
+		ask  func()
+		door door
+	}{
+		{"resolve", func() { _, _ = l.Resolve(ctx, "r.example.com") }, doorResolve},
+		{"banner", func() { _, _ = l.Banner(ctx, "b.example.com", 25) }, doorBanner},
+		{"handshake", func() { _, _ = l.Handshake(ctx, "h.example.com", 993, transport.HandshakeOptions{}) }, doorHandshake},
+		{"page", func() { _, _ = l.Page(ctx, "p.example.com", 443, true) }, doorPage},
+	}
+	var want ledgerCounts
+	for _, st := range steps {
+		st.ask()
+		want.asked[st.door]++
+		want.turnedAway[st.door]++
+		if got := l.counts(); got != want {
+			t.Fatalf("after the %s ask: asked %v, turned away %v; want %v and %v", st.name, got.asked, got.turnedAway, want.asked, want.turnedAway)
+		}
 	}
 }
