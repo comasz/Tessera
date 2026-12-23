@@ -102,6 +102,7 @@ type env struct {
 	t        testing.TB
 	store    *authz.MemoryStore
 	sink     *authz.MemorySink
+	audit    *authz.AuditLog
 	engine   *authz.Engine
 	resolver *fakeResolver
 	roots    *x509.CertPool
@@ -141,7 +142,8 @@ func newEnv(t testing.TB, scope []string, warrantTier authz.Tier, opts ...envOpt
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine, err := authz.NewEngine(e.store, authz.NewAuditLog(sink), lim, authz.WithNAT64Prefixes(nat64))
+	e.audit = authz.NewAuditLog(sink)
+	engine, err := authz.NewEngine(e.store, e.audit, lim, authz.WithNAT64Prefixes(nat64))
 	if err != nil {
 		t.Fatal(err)
 	}
