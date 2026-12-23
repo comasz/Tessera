@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -89,6 +90,11 @@ func (r Record) computeHash() string {
 
 // ErrAuditTampered is returned when a chain does not verify.
 var ErrAuditTampered = errors.New("the audit log has been altered or is incomplete")
+
+// ErrAuditWrite is wrapped by the error of an append that the sink did not
+// take. The record is then not in the log, so a caller that counts records can
+// tell a decision that has none from one that has.
+var ErrAuditWrite = errors.New("the audit record could not be written")
 
 // VerifyChain checks sequence numbers, links and hashes of records in order.
 func VerifyChain(recs []Record) error {
@@ -190,11 +196,15 @@ type AuditLog struct {
 	seq  uint64
 	prev string
 	now  func() time.Time
+	// runs counts the records the chain holds for each run, so a caller can ask
+	// how many a run has written without reading the whole log back. A record
+	// is counted only after the sink took it.
+	runs map[runKey]map[tallyKey]int
 }
 
 // NewAuditLog starts a new chain.
 func NewAuditLog(sink Sink) *AuditLog {
-	return &AuditLog{sink: sink, prev: genesisHash, now: time.Now}
+	return &AuditLog{sink: sink, prev: genesisHash, now: time.Now, runs: map[runKey]map[tallyKey]int{}}
 }
 
 // ResumeAuditLog continues a chain from existing, verified records.
@@ -205,6 +215,9 @@ func ResumeAuditLog(sink Sink, existing []Record) (*AuditLog, error) {
 	l := NewAuditLog(sink)
 	if n := len(existing); n > 0 {
 		l.seq, l.prev = existing[n-1].Seq, existing[n-1].Hash
+	}
+	for _, r := range existing {
+		l.count(r.Entry)
 	}
 	return l, nil
 }
@@ -218,8 +231,101 @@ func (l *AuditLog) Append(e Entry) (Record, error) {
 	rec := Record{Seq: l.seq + 1, Time: l.now().UTC(), Entry: e.clipped(), PrevHash: l.prev}
 	rec.Hash = rec.computeHash()
 	if err := l.sink.Write(rec); err != nil {
-		return Record{}, fmt.Errorf("writing audit record: %w", err)
+		return Record{}, fmt.Errorf("writing audit record: %w: %w", ErrAuditWrite, err)
 	}
 	l.seq, l.prev = rec.Seq, rec.Hash
+	l.count(rec.Entry)
 	return rec, nil
+}
+
+// count adds a stored entry to the tally of its run. An entry with no run, such
+// as one about a warrant, belongs to no run and is not counted. The caller holds
+// the lock, or has the log to itself.
+func (l *AuditLog) count(e Entry) {
+	if e.RunID == "" {
+		return
+	}
+	k := runKey{warrant: e.WarrantID, run: e.RunID}
+	m := l.runs[k]
+	if m == nil {
+		m = map[tallyKey]int{}
+		l.runs[k] = m
+	}
+	m[tallyKey{action: e.Action, outcome: e.Outcome}]++
+}
+
+// RunTally says how many records the log holds for one run of one warrant, by
+// action and outcome. It counts the records the chain holds, as the sink took
+// them; a record whose write failed is not in it. The result is a copy, so what
+// the caller does with it cannot change the log, and a run that has written
+// nothing gives an empty tally.
+func (l *AuditLog) RunTally(warrantID, runID string) RunTally {
+	k := runKey{warrant: clip(warrantID), run: clip(runID)}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	t := RunTally{counts: make(map[tallyKey]int, len(l.runs[k]))}
+	for tk, n := range l.runs[k] {
+		t.counts[tk] = n
+		t.total += n
+	}
+	return t
+}
+
+type runKey struct{ warrant, run string }
+
+type tallyKey struct{ action, outcome string }
+
+// RunTally is a count of audit records for one run, by action and outcome. The
+// zero value counts nothing.
+type RunTally struct {
+	counts map[tallyKey]int
+	total  int
+}
+
+// Total is how many records the tally counts.
+func (t RunTally) Total() int { return t.total }
+
+// Count is how many records have the action, whatever their outcome.
+func (t RunTally) Count(action string) int {
+	n := 0
+	for k, c := range t.counts {
+		if k.action == action {
+			n += c
+		}
+	}
+	return n
+}
+
+// CountOutcome is how many records have the action and the outcome.
+func (t RunTally) CountOutcome(action, outcome string) int {
+	return t.counts[tallyKey{action: action, outcome: outcome}]
+}
+
+// Actions lists the actions the tally holds a record of, in order.
+func (t RunTally) Actions() []string {
+	seen := map[string]bool{}
+	var out []string
+	for k := range t.counts {
+		if !seen[k.action] {
+			seen[k.action] = true
+			out = append(out, k.action)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Since returns the records t counts that earlier does not: what was written
+// between two tallies of the same run. A count that is not higher than the
+// earlier one is left out, so tallies taken in the wrong order give less, never
+// a negative number.
+func (t RunTally) Since(earlier RunTally) RunTally {
+	d := RunTally{counts: map[tallyKey]int{}}
+	for k, c := range t.counts {
+		if n := c - earlier.counts[k]; n > 0 {
+			d.counts[k] = n
+			d.total += n
+		}
+	}
+	return d
 }

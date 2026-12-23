@@ -22,6 +22,16 @@ const (
 	actionHandshake = "tls-handshake"
 )
 
+// The audit actions the prober's doors write, for code that reads the log back
+// to see what a run did. Each door writes one record under its action for every
+// call that reaches a decision. A page is a GET, so it writes ActionGet.
+const (
+	ActionResolve   = actionResolve
+	ActionBanner    = actionBanner
+	ActionHandshake = actionHandshake
+	ActionGet       = actionGet
+)
+
 // maxHostLen is the longest host name a probe accepts.
 const maxHostLen = 253
 
@@ -56,6 +66,21 @@ func (l *Layer) Prober(c Check) (*Prober, error) {
 		layer: l, check: c, dialer: &dialer{layer: l, check: c},
 		web: newClient(l, c, nil, &webBinding{ports: l.ports}),
 	}, nil
+}
+
+// Binding is what a prober was bound to when the layer made it.
+type Binding struct {
+	WarrantID string
+	RunID     string
+	Tier      authz.Tier
+}
+
+// Binding says which warrant, run and tier the prober is bound to. A caller that
+// keeps the outcome of what it asked reads the warrant and the run from here, so
+// the outcome cannot claim a run the prober was not bound to. It gives no way to
+// change the binding, and the approval of an intrusive run is not part of it.
+func (p *Prober) Binding() Binding {
+	return Binding{WarrantID: p.check.WarrantID, RunID: p.check.RunID, Tier: p.check.Tier}
 }
 
 // probePorts is the set of ports a probe may connect to: the common ports and

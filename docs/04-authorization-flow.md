@@ -217,6 +217,36 @@ Each request costs one `http-get` record. A refusal after the decision, because 
 
 The result counts the pages the run asked for. As in the other runs they match the audit log when nothing was turned away before a decision, and a refusal after a decision writes two records.
 
+## Enumeration runs
+
+The three enumeration steps run together as one run (see the scanner spec). It adds no door of its own and no way to ask for anything the steps could not: it takes one prober, bound by the transport to one warrant, one run and one tier, and hands each step a thin counter in its place that passes every call through, with the arguments it was given, and returns what came back. The record of the run reads its warrant, run and tier from the prober, so it cannot claim a run the prober was not bound to.
+
+**A run is checked against the log.** The audit log keeps a count of the records it stored for each run of each warrant, by action and outcome, and a run can read it and nothing else: it cannot write a record or change one. A record is counted only after the sink took it, so a decision that could not be recorded is not in the count, and a log resumed from a file counts the records it resumed from. Before a run asks anything it reads the count for its run id, and refuses to start if it is not zero: a run id is used once, and a second run under it could not be told from the first.
+
+During each step the counter notes every call the step makes at each door, and after the step the log's count is read again. For each kind of ask the step used, the records the log gained must be
+
+- no more than the asks, because each ask that reaches a decision has exactly one record: more means something else wrote under this run;
+- no fewer than the asks less those that were turned away, because an ask that reached a decision and has no record is a request that went out unrecorded. An ask can be turned away without a record only in a few ways, and the counter knows them: the rate limit, a request the transport will not build, a decision that could not be written to the log, and the end of the run's context. An ask that ended in one of these can also have a record, so they only widen what is allowed, never narrow it.
+
+A `dns-recheck` record belongs to a refused ask, so the log may gain no more of them than the step had refused asks. A record whose action is none the step asks for (a handshake in the liveness step, say) is a disagreement too, and its text goes through the same cleaning as any text a record carries. The number the step keeps in its own result (lookups, connections, handshakes, requests) is held against the count at the door, since that is the number other code will read. Finally, after the last step, the log's count for the run less what the steps account for must be zero: a record that landed between two steps, or after the last, is no step's.
+
+Where any of this fails, the step's accounting lists the problem in words made of numbers and the fixed action labels, the record carries it, and the run returns an error that wraps `ErrAuditMismatch` along with the whole record. It is not a refusal, because the engine has already decided every ask; it says that the log and the run cannot both be right, and a missing record in particular is the one thing the rule "no record, no request" exists to prevent.
+
+**How a run ends.** A step that ran to the end is `done`. A step that the context or a refusal about the whole run cut short is `stopped`, and the later steps are `not-run`: after such a refusal the engine would refuse each of them in turn, and after a cancel they would only ask for what the cancel is meant to stop. A refusal about one name never stops a run. A run whose last name was the one that drew a whole-run refusal has nothing left unreached and ends `complete`, as the steps do.
+
+```json
+{
+  "enum": {
+    "liveness_ports": [443, 80],
+    "service_ports": [22, 443],
+    "https_ports": [443],
+    "http_ports": [80]
+  }
+}
+```
+
+The step limits above are all a run needs. A step whose list is empty is off, which is what to do after emptying `checks.ports` to probe nothing: empty all of the liveness, service, https and http lists and the run is a record of three steps that are off and asks nothing. The service and web lists cannot be filled while `liveness_ports` is empty, because those steps ask only about names the liveness check found answering.
+
 ## Passive lookups at a third-party source
 
 A passive check sends nothing to the target. It asks somebody else, such as a certificate transparency search, what they know about a domain. That is the one case where the transport talks to a host the warrant does not name, so it is narrower than anything else the transport does.

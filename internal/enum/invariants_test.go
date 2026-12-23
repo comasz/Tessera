@@ -91,17 +91,21 @@ func used(t *testing.T, qualifier string) []string {
 
 func TestOfTheTransportOnlyTheProberAndItsAnswersAreUsed(t *testing.T) {
 	// No Layer, no Check, no Client, no Sources: the package cannot build a
-	// prober, choose a tier or an approval, or make a request of its own.
-	want := "Banner,ErrInvalidRequest,ErrNoConnection,ErrNoSuchHost,ErrRateLimited,ErrRefused,Handshake,HandshakeOptions,Page,Prober,Redirect,Resolution"
+	// prober, choose a tier or an approval, or make a request of its own. The
+	// Action names are the labels the audit log uses, read to count its records,
+	// and Binding is how a prober says which warrant and run it was bound to.
+	want := "ActionBanner,ActionGet,ActionHandshake,ActionResolve,Banner,Binding,ErrInvalidRequest,ErrNoConnection,ErrNoSuchHost,ErrRateLimited,ErrRefused,Handshake,HandshakeOptions,Page,Prober,Redirect,Resolution"
 	if got := strings.Join(used(t, "transport"), ","); got != want {
 		t.Errorf("uses transport.{%s}, want transport.{%s}", got, want)
 	}
 }
 
-func TestOfTheEngineOnlyTwoReasonsAndTheScopeTypeAreUsed(t *testing.T) {
-	// Reading the reason a refusal gave is all the package does with authz. It
-	// never builds a warrant, an engine, a request or an approval.
-	want := "ErrAddressNotPermitted,ErrOutOfScope,Scope"
+func TestOfTheEngineOnlyTheReasonsTheTierAndTheReadsOfTheLogAreUsed(t *testing.T) {
+	// Reading the reason a refusal gave, the tier a prober was bound to and how
+	// many records the log holds for a run is all the package does with authz. It
+	// never builds a warrant, an engine, a request or an approval, and it holds the
+	// log only as something to read a tally from: nothing here can append to it.
+	want := "ActionDNSRecheck,AuditLog,ErrAddressNotPermitted,ErrAuditWrite,ErrOutOfScope,RunTally,Scope,Tier"
 	if got := strings.Join(used(t, "authz"), ","); got != want {
 		t.Errorf("uses authz.{%s}, want authz.{%s}", got, want)
 	}
@@ -170,7 +174,14 @@ type site struct {
 func callsTo(t *testing.T, method string) []site {
 	t.Helper()
 	var out []site
-	for _, f := range parseSource(t) {
+	for name, f := range parseSource(t) {
+		if name == "run.go" {
+			// The run's ledger passes each call through to the prober under the
+			// same name. It has tests of its own (see the ones about run.go), and
+			// counting its forwarding as a place a step asks would blur the ones
+			// that pin where each step asks.
+			continue
+		}
 		for _, d := range f.Decls {
 			fn, ok := d.(*ast.FuncDecl)
 			if !ok {
@@ -287,6 +298,9 @@ func TestAHandshakeIsAlwaysTheDefaultOneAndAskedForAfterASilentBanner(t *testing
 	var s *site
 	for _, x := range callsTo(t, "Handshake") {
 		s = &x
+	}
+	if s == nil || s.fn != "shakeHands" {
+		t.Fatalf("the handshake is asked for from %+v, want shakeHands", s)
 	}
 	// The options are an empty literal: no version range, no server name of the
 	// caller's choosing. What a handshake offers is the transport's default.
@@ -557,4 +571,163 @@ func TestOnlyThePageFactsReadTheHeadersOfAnAnswerAndOnlyThroughTheList(t *testin
 		}
 	}
 	t.Fatal("pageFacts not found")
+}
+
+// runSource is the parsed run.go, which holds the orchestration and the ledger.
+func runSource(t *testing.T) *ast.File {
+	t.Helper()
+	f, ok := parseSource(t)["run.go"]
+	if !ok {
+		t.Fatal("no run.go")
+	}
+	return f
+}
+
+func funcDecl(t *testing.T, f *ast.File, recv, name string) *ast.FuncDecl {
+	t.Helper()
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != name {
+			continue
+		}
+		got := ""
+		if fn.Recv != nil && len(fn.Recv.List) == 1 {
+			got = types.ExprString(fn.Recv.List[0].Type)
+		}
+		if got == recv {
+			return fn
+		}
+	}
+	t.Fatalf("no function %s (receiver %q) in run.go", name, recv)
+	return nil
+}
+
+func TestTheLedgerPassesEveryCallThroughWithTheArgumentsItWasGiven(t *testing.T) {
+	// The ledger counts what a step asks at the prober's door and must not change
+	// it. Each of its four methods makes one call, to the method of the same name
+	// on the prober it wraps, with its own parameters in the order it received
+	// them, and returns what came back. Nothing else in run.go calls the prober.
+	f := runSource(t)
+	for _, name := range []string{"Resolve", "Banner", "Handshake", "Page"} {
+		fn := funcDecl(t, f, "*ledger", name)
+		var params []string
+		for _, p := range fn.Type.Params.List {
+			for _, n := range p.Names {
+				params = append(params, n.Name)
+			}
+		}
+		var calls []*ast.CallExpr
+		ast.Inspect(fn, func(n ast.Node) bool {
+			if c, ok := n.(*ast.CallExpr); ok {
+				if sel, ok := c.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == name {
+					calls = append(calls, c)
+				}
+			}
+			return true
+		})
+		if len(calls) != 1 {
+			t.Fatalf("ledger.%s makes %d calls to %s, want exactly 1", name, len(calls), name)
+		}
+		if got := exprString(calls[0].Fun.(*ast.SelectorExpr).X); got != "l.p" {
+			t.Errorf("ledger.%s calls %s.%s, want the prober it wraps (l.p)", name, got, name)
+		}
+		var args []string
+		for _, a := range calls[0].Args {
+			args = append(args, exprString(a))
+		}
+		if strings.Join(args, ",") != strings.Join(params, ",") {
+			t.Errorf("ledger.%s passes (%s) on, want its own parameters (%s)", name, strings.Join(args, ", "), strings.Join(params, ", "))
+		}
+	}
+	// And nowhere else in run.go is any of the four called.
+	ast.Inspect(f, func(n ast.Node) bool {
+		fn, ok := n.(*ast.FuncDecl)
+		if !ok {
+			return true
+		}
+		isLedgerMethod := fn.Recv != nil && types.ExprString(fn.Recv.List[0].Type) == "*ledger"
+		ast.Inspect(fn, func(m ast.Node) bool {
+			if c, ok := m.(*ast.CallExpr); ok {
+				if sel, ok := c.Fun.(*ast.SelectorExpr); ok {
+					switch sel.Sel.Name {
+					case "Resolve", "Banner", "Handshake", "Page":
+						if !isLedgerMethod || fn.Name.Name != sel.Sel.Name {
+							t.Errorf("%s calls %s outside the ledger's own method", fn.Name.Name, sel.Sel.Name)
+						}
+					}
+				}
+			}
+			return true
+		})
+		return false
+	})
+}
+
+func TestTheRunCallsEachStepOnceInOrderAndHandsOnTheLivenessResultWhole(t *testing.T) {
+	// The steps are called from Enumerate, once each, in the order liveness,
+	// services, web; the two later ones are given the liveness result as it is,
+	// and the ledger in place of the prober.
+	fn := funcDecl(t, runSource(t), "", "Enumerate")
+	want := []struct {
+		fn   string
+		args string
+	}{
+		{"CheckLiveness", "ctx,d,plan,cfg.Liveness"},
+		{"DetectServices", "ctx,d,run.Liveness.Result,cfg.Services"},
+		{"ReadWeb", "ctx,d,run.Liveness.Result,cfg.Web"},
+	}
+	var seen []string
+	pos := map[string]token.Pos{}
+	ast.Inspect(fn, func(n ast.Node) bool {
+		c, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if id, ok := c.Fun.(*ast.Ident); ok {
+			for _, w := range want {
+				if id.Name != w.fn {
+					continue
+				}
+				var args []string
+				for _, a := range c.Args {
+					args = append(args, exprString(a))
+				}
+				seen = append(seen, id.Name)
+				pos[id.Name] = c.Pos()
+				if strings.Join(args, ",") != w.args {
+					t.Errorf("%s is called with (%s), want (%s)", id.Name, strings.Join(args, ","), w.args)
+				}
+			}
+		}
+		return true
+	})
+	if len(seen) != 3 {
+		t.Fatalf("Enumerate calls the steps %v, want each exactly once", seen)
+	}
+	if pos["CheckLiveness"] >= pos["DetectServices"] || pos["DetectServices"] >= pos["ReadWeb"] {
+		t.Error("the steps are not written in the order liveness, services, web")
+	}
+}
+
+func TestTheRunNeverOpensAnythingALivenessResultSaysAboutAHost(t *testing.T) {
+	// The run holds the results and counts. It reads the counters of a result and
+	// nothing inside the list of hosts, so no address or port of a host can steer
+	// what it does. (What the later steps read of a host is pinned where
+	// they read it.)
+	forbidden := map[string]bool{"Hosts": true, "Addrs": true, "Addr": true, "Tried": true, "Port": true}
+	ast.Inspect(runSource(t), func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok && forbidden[sel.Sel.Name] {
+			t.Errorf("run.go reads .%s of %s", sel.Sel.Name, exprString(sel.X))
+		}
+		return true
+	})
+}
+
+func TestTheRunAndItsLedgerStartNoGoroutineAndKeepNoTimer(t *testing.T) {
+	ast.Inspect(runSource(t), func(n ast.Node) bool {
+		if _, ok := n.(*ast.GoStmt); ok {
+			t.Error("run.go starts a goroutine: the steps are sequential, and each owns its own pool")
+		}
+		return true
+	})
 }

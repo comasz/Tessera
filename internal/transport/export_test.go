@@ -145,6 +145,9 @@ type ProbeOptions struct {
 	// BannerTimeout is how long a banner read waits for a silent server. The
 	// default is short, so a silent server ends a test quickly.
 	BannerTimeout time.Duration
+	// AuditStopsAfter, when set, makes the audit sink fail every write after that
+	// many records, like a disk that fills up. Records then returns what was stored.
+	AuditStopsAfter *int
 }
 
 // NewProbeFixture builds a layer under a warrant at the active-safe tier for
@@ -156,7 +159,16 @@ func NewProbeFixture(t testing.TB, scope []string, dns map[string]string, o Prob
 		timeout = 100 * time.Millisecond
 	}
 	f := &ProbeFixture{routes: map[string]string{}, servers: map[string]*fixtureServer{}}
-	f.e = newEnv(t, scope, authz.TierActiveSafe, withDNS(dns), withBanner(4096, timeout))
+	opts := []envOption{withDNS(dns), withBanner(4096, timeout)}
+	var failing *failingSink
+	if o.AuditStopsAfter != nil {
+		failing = &failingSink{after: *o.AuditStopsAfter}
+		opts = append(opts, withSink(failing))
+	}
+	f.e = newEnv(t, scope, authz.TierActiveSafe, opts...)
+	if failing != nil {
+		f.e.sink = &failing.inner
+	}
 	f.e.layer.dial = func(ctx context.Context, _ *net.Dialer, address string) (net.Conn, error) {
 		f.mu.Lock()
 		f.dialed = append(f.dialed, address)
@@ -362,8 +374,23 @@ func (f *ProbeFixture) Application(address string) int {
 	return 0
 }
 
-// Prober returns a prober for a check at the active-safe tier under warrant w-1.
+// Prober returns a prober for a check at the active-safe tier under warrant w-1
+// and run run-1.
 func (f *ProbeFixture) Prober() *Prober { return f.e.prober(authz.TierActiveSafe) }
+
+// ProberForRun returns a prober at the active-safe tier under warrant w-1, bound
+// to the run with this id.
+func (f *ProbeFixture) ProberForRun(runID string) *Prober {
+	f.e.t.Helper()
+	p, err := f.e.layer.Prober(Check{WarrantID: "w-1", RunID: runID, Tier: authz.TierActiveSafe})
+	if err != nil {
+		f.e.t.Fatal(err)
+	}
+	return p
+}
+
+// Audit is the audit log the layer's engine writes to.
+func (f *ProbeFixture) Audit() *authz.AuditLog { return f.e.audit }
 
 // Settings are the settings the layer was built from.
 func (f *ProbeFixture) Settings() settings.Settings { return settings.Default() }
