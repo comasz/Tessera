@@ -545,6 +545,7 @@ func TestTheProbePortsAreTheSettingsPortLists(t *testing.T) {
 	s.Checks.ExposedPorts = []int{3306, 443}
 	s.Enum.LivenessPorts = []int{443} // 80 is no longer one of the ports
 	s.Enum.ServicePorts = []int{22, 443}
+	s.Enum.HTTPSPorts, s.Enum.HTTPPorts = []int{443}, nil
 	e := newEnv(t, loopbackScope, authz.TierActiveSafe)
 	l, err := New(Config{Engine: e.engine, Settings: s})
 	if err != nil {
@@ -567,6 +568,7 @@ func TestTheProbePortsAreTheSettingsPortLists(t *testing.T) {
 	s.Checks.Ports, s.Checks.ExposedPorts = nil, nil
 	s.Enum.LivenessPorts = nil // and with it, nothing to check for liveness either
 	s.Enum.ServicePorts = nil  // or for its services
+	s.Enum.HTTPSPorts = nil    // or for its web pages
 	l, err = New(Config{Engine: e.engine, Settings: s})
 	if err != nil {
 		t.Fatal(err)

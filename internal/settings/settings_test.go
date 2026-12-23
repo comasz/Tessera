@@ -601,7 +601,7 @@ func TestALivenessPortMustBeOneAProbeMayUse(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	// Both together are fine.
-	if _, err := Parse(strings.NewReader(`{"checks":{"ports":[443]},"enum":{"liveness_ports":[443],"service_ports":[443]}}`)); err != nil {
+	if _, err := Parse(strings.NewReader(`{"checks":{"ports":[443]},"enum":{"liveness_ports":[443],"service_ports":[443],"https_ports":[443],"http_ports":[]}}`)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -633,11 +633,11 @@ func TestAnEmptyLivenessListTurnsTheCheckOffSoProbingCanBeSwitchedOff(t *testing
 	if err == nil || !strings.Contains(err.Error(), "enum.liveness_ports") {
 		t.Fatalf("a liveness port with nothing to probe was accepted: %v", err)
 	}
-	s, err := Parse(strings.NewReader(`{"checks":{"ports":[],"exposed_ports":[]},"enum":{"liveness_ports":[],"service_ports":[]}}`))
+	s, err := Parse(strings.NewReader(`{"checks":{"ports":[],"exposed_ports":[]},"enum":{"liveness_ports":[],"service_ports":[],"https_ports":[],"http_ports":[]}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Enum.LivenessPorts) != 0 || len(s.Enum.ServicePorts) != 0 || len(s.Checks.Ports) != 0 {
+	if len(s.Enum.LivenessPorts) != 0 || len(s.Enum.ServicePorts) != 0 || len(s.Enum.HTTPSPorts) != 0 || len(s.Enum.HTTPPorts) != 0 || len(s.Checks.Ports) != 0 {
 		t.Fatalf("settings = %+v", s)
 	}
 	// The service list has to be emptied too: it does not fall back to anything.
@@ -723,6 +723,7 @@ func TestMoreThanSixteenServicePortsIsRefusedWhateverChecksPortsHolds(t *testing
 	s := Default()
 	s.Checks.Ports = ports // every one of them is a probe port
 	s.Enum.LivenessPorts = ports[:2]
+	s.Enum.HTTPSPorts, s.Enum.HTTPPorts = ports[:1], ports[1:2]
 	s.Enum.ServicePorts = ports
 	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "enum.service_ports") || !strings.Contains(err.Error(), "16") {
 		t.Fatalf("got %v", err)
@@ -744,6 +745,115 @@ func TestServiceSettingsBuiltInCodeCannotSkipTheChecks(t *testing.T) {
 		"a banner without end": func(s *Settings) { s.Enum.MaxBannerChars = 1 << 20 },
 		"no certificate names": func(s *Settings) { s.Enum.MaxCertNames = 0 },
 		"unbounded cert names": func(s *Settings) { s.Enum.MaxCertNames = 1 << 20 },
+	} {
+		s := Default()
+		edit(&s)
+		if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "enum.") {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+}
+
+func TestWebSettingsDefaultsAndOverrides(t *testing.T) {
+	d := Default().Enum
+	if fmt.Sprint(d.HTTPSPorts) != "[443 8443]" || fmt.Sprint(d.HTTPPorts) != "[80 8080]" || d.MaxHeaderChars != 512 {
+		t.Fatalf("documented default changed: %+v", d)
+	}
+	for _, p := range append(slices.Clone(d.HTTPSPorts), d.HTTPPorts...) {
+		if !slices.Contains(Default().Checks.Ports, p) {
+			t.Errorf("default web port %d is not in the default checks.ports", p)
+		}
+	}
+	s, err := Parse(strings.NewReader(`{"enum":{"https_ports":[8443,443],"http_ports":[80],"max_header_chars":2048}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(s.Enum.HTTPSPorts) != "[8443 443]" || fmt.Sprint(s.Enum.HTTPPorts) != "[80]" || s.Enum.MaxHeaderChars != 2048 {
+		t.Fatalf("override = %+v: a list replaces the default, in the order written", s.Enum)
+	}
+	// One list changed leaves the other as it was.
+	s, err = Parse(strings.NewReader(`{"enum":{"http_ports":[]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(s.Enum.HTTPSPorts) != "[443 8443]" || len(s.Enum.HTTPPorts) != 0 {
+		t.Fatalf("override = %+v", s.Enum)
+	}
+}
+
+func TestWebSettingsBoundsAreEnforcedAndNameTheSetting(t *testing.T) {
+	for _, in := range []string{
+		`{"enum":{"https_ports":[],"http_ports":[]}}`,
+		`{"enum":{"https_ports":null,"http_ports":null}}`,
+		`{"enum":{"https_ports":[443],"http_ports":[80]}}`,
+		`{"enum":{"https_ports":[21,22,25,465,587,993,995,8443],"http_ports":[]}}`, // the eight of the limit
+		`{"enum":{"max_header_chars":16}}`,
+		`{"enum":{"max_header_chars":4096}}`,
+	} {
+		if _, err := Parse(strings.NewReader(in)); err != nil {
+			t.Errorf("%s: %v", in, err)
+		}
+	}
+	for in, setting := range map[string]string{
+		`{"enum":{"https_ports":[443,443]}}`:                                            "enum.https_ports",
+		`{"enum":{"http_ports":[80,80]}}`:                                               "enum.http_ports",
+		`{"enum":{"https_ports":[0]}}`:                                                  "enum.https_ports",
+		`{"enum":{"http_ports":[65536]}}`:                                               "enum.http_ports",
+		`{"enum":{"https_ports":[3306]}}`:                                               "enum.https_ports", // an exposed-service port, not a checks port
+		`{"enum":{"http_ports":[9999]}}`:                                                "9999",
+		`{"enum":{"https_ports":[443],"http_ports":[443]}}`:                             "both",
+		`{"enum":{"https_ports":[8443,80],"http_ports":[80]}}`:                          "port 80 is listed in both",
+		`{"enum":{"https_ports":[21,22,25,465,587],"http_ports":[80,443,8080,8443]}}`:   "at most 8",
+		`{"enum":{"max_header_chars":15}}`:                                              "enum.max_header_chars",
+		`{"enum":{"max_header_chars":4097}}`:                                            "enum.max_header_chars",
+		`{"enum":{"max_header_chars":0}}`:                                               "enum.max_header_chars",
+		`{"enum":{"max_header_chars":-1}}`:                                              "enum.max_header_chars",
+		`{"checks":{"ports":[443]},"enum":{"liveness_ports":[443],"service_ports":[]}}`: "enum.https_ports", // 8443 is no longer a probe port
+	} {
+		_, err := Parse(strings.NewReader(in))
+		if err == nil || !strings.Contains(err.Error(), setting) {
+			t.Errorf("%s: got %v, want a refusal that names %s", in, err, setting)
+		}
+	}
+	for _, in := range []string{
+		`{"enum":{"https_ports":["443"]}}`,
+		`{"enum":{"http_ports":80}}`,
+		`{"enum":{"max_header_chars":"512"}}`,
+		`{"enum":{"max_header_chars":1.5}}`,
+		`{"enum":{"http_port":[80]}}`,
+	} {
+		if _, err := Parse(strings.NewReader(in)); err == nil {
+			t.Errorf("%s was accepted", in)
+		}
+	}
+	if MaxWebPorts != 8 {
+		t.Errorf("MaxWebPorts = %d: the documented limit is eight", MaxWebPorts)
+	}
+}
+
+func TestAnUnusableWebSettingFailsTheSameWayEveryTime(t *testing.T) {
+	// Both lists are wrong; the file has to name the same one each time, not
+	// whichever a map happened to yield first.
+	for range 50 {
+		_, err := Parse(strings.NewReader(`{"enum":{"https_ports":[9999],"http_ports":[9998]}}`))
+		if err == nil || !strings.Contains(err.Error(), "enum.https_ports") {
+			t.Fatalf("got %v", err)
+		}
+	}
+}
+
+func TestWebSettingsBuiltInCodeCannotSkipTheChecks(t *testing.T) {
+	for name, edit := range map[string]func(*Settings){
+		"a port not allowed":   func(s *Settings) { s.Enum.HTTPSPorts = []int{31337} },
+		"a port twice":         func(s *Settings) { s.Enum.HTTPPorts = []int{80, 80} },
+		"a port in both lists": func(s *Settings) { s.Enum.HTTPPorts = []int{443} },
+		"too many ports": func(s *Settings) {
+			s.Enum.HTTPSPorts = []int{21, 22, 25, 465, 587}
+			s.Enum.HTTPPorts = []int{80, 8080, 993, 995}
+		},
+		"no room for a header": func(s *Settings) { s.Enum.MaxHeaderChars = 0 },
+		"a header without end": func(s *Settings) { s.Enum.MaxHeaderChars = 1 << 20 },
+		"a port out of range":  func(s *Settings) { s.Enum.HTTPSPorts = []int{70000} },
 	} {
 		s := Default()
 		edit(&s)

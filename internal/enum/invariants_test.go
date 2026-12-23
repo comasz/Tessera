@@ -92,7 +92,7 @@ func used(t *testing.T, qualifier string) []string {
 func TestOfTheTransportOnlyTheProberAndItsAnswersAreUsed(t *testing.T) {
 	// No Layer, no Check, no Client, no Sources: the package cannot build a
 	// prober, choose a tier or an approval, or make a request of its own.
-	want := "Banner,ErrInvalidRequest,ErrNoSuchHost,ErrRateLimited,ErrRefused,Handshake,HandshakeOptions,Prober,Resolution"
+	want := "Banner,ErrInvalidRequest,ErrNoConnection,ErrNoSuchHost,ErrRateLimited,ErrRefused,Handshake,HandshakeOptions,Page,Prober,Redirect,Resolution"
 	if got := strings.Join(used(t, "transport"), ","); got != want {
 		t.Errorf("uses transport.{%s}, want transport.{%s}", got, want)
 	}
@@ -153,6 +153,9 @@ func TestTheProberInterfacesHoldTwoMethodsEachAndNothingThatSends(t *testing.T) 
 	if got := interfaceMethods(t, "ServiceProber"); got != "Banner,Handshake" {
 		t.Errorf("ServiceProber has methods %s: a way to listen at a port and a way to shake hands, and no lookup", got)
 	}
+	if got := interfaceMethods(t, "WebProber"); got != "Page" {
+		t.Errorf("WebProber has methods %s: one way to ask for a front page, and no lookup, no banner and no handshake", got)
+	}
 }
 
 // callsTo returns where a method with this name is called, as "function" names,
@@ -211,6 +214,7 @@ func TestEachKindOfAskIsMadeInOnePlace(t *testing.T) {
 		"Resolve":   "lookup",
 		"Banner":    "contact,readBanner",
 		"Handshake": "shakeHands",
+		"Page":      "fetchPage",
 	} {
 		sites := callsTo(t, method)
 		got := funcs(sites)
@@ -236,7 +240,7 @@ func TestEveryAskIsForTheNameItWasGivenNotForAnAddress(t *testing.T) {
 	for _, c := range []struct {
 		method, fn string
 		args       int
-	}{{"Banner", "contact", 3}, {"Banner", "readBanner", 3}, {"Handshake", "shakeHands", 4}} {
+	}{{"Banner", "contact", 3}, {"Banner", "readBanner", 3}, {"Handshake", "shakeHands", 4}, {"Page", "fetchPage", 4}} {
 		var s *site
 		for _, x := range callsTo(t, c.method) {
 			if x.fn == c.fn {
@@ -457,4 +461,100 @@ func TestNothingInThePackageBuildsAWarrantOrReadsAResolvedAddressAsAPermit(t *te
 	if got := strings.Join(uses, ","); got != "liveness.go:h,liveness.go:h,liveness.go:res" {
 		t.Errorf("Addrs is used at %s: a reported address must not feed a decision or a contact", got)
 	}
+}
+
+func TestAWebRunAsksForOnePageAtATimeInOrderAndNeverRetries(t *testing.T) {
+	// askEndpoint is called from askHost, once, inside one range loop over the
+	// configured endpoints and no other loop; the page is asked for once in
+	// fetchPage and fetchPage once in askEndpoint, neither inside any loop. That is
+	// what keeps a port from being asked twice and a name from being swept.
+	for _, c := range []struct{ method, from string }{{"askEndpoint", "askHost"}, {"fetchPage", "askEndpoint"}, {"Page", "fetchPage"}} {
+		sites := callsTo(t, c.method)
+		if len(sites) != 1 || sites[0].fn != c.from {
+			t.Fatalf("%s is called from %v, want only %s", c.method, funcs(sites), c.from)
+		}
+		wantLoops := 0
+		if c.method == "askEndpoint" {
+			wantLoops = 1
+		}
+		if sites[0].fors != 0 || len(sites[0].loops) != wantLoops {
+			t.Errorf("the call of %s is inside %d range loops (%s) and %d for loops, want %d range loops and no for loop", c.method, len(sites[0].loops), loopOver(sites[0].loops), sites[0].fors, wantLoops)
+		}
+		if wantLoops == 1 && exprString(sites[0].loops[0].X) != "w.cfg.Endpoints" {
+			t.Errorf("askEndpoint is called inside a loop over %s, want w.cfg.Endpoints", loopOver(sites[0].loops))
+		}
+	}
+	if got := callsTo(t, "askHost"); len(got) != 1 || got[0].fn != "ReadWeb" {
+		t.Errorf("askHost is called from %v, want only ReadWeb", funcs(got))
+	}
+}
+
+func TestAPageIsAskedForOnTheEndpointsPortAndSchemeAndNothingElse(t *testing.T) {
+	// The port and the scheme come from the settings through the endpoint, and the
+	// host is the name: nothing a liveness run or a server said reaches the call.
+	var s *site
+	for _, x := range callsTo(t, "fetchPage") {
+		s = &x
+	}
+	if s == nil || s.fn != "askEndpoint" || len(s.call.Args) != 4 {
+		t.Fatalf("fetchPage is not called from askEndpoint with four arguments: %+v", s)
+	}
+	for i, want := range []string{"ctx", "name", "ep.Port", "ep.Secure"} {
+		if got := exprString(s.call.Args[i]); got != want {
+			t.Errorf("argument %d of fetchPage is %s, want %s", i, got, want)
+		}
+	}
+}
+
+func TestOnlyThePageFactsReadTheHeadersOfAnAnswerAndOnlyThroughTheList(t *testing.T) {
+	// A response header is read in one place, one range over the whole block,
+	// whose body keeps a header only if its name is in the fixed list. Nothing
+	// else in the package touches the headers of a page.
+	var reads []string
+	for name, f := range parseSource(t) {
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "Header" {
+					if id, ok := sel.X.(*ast.Ident); ok && id.Name == "pg" {
+						reads = append(reads, name+" "+fn.Name.Name)
+					}
+				}
+				return true
+			})
+		}
+	}
+	if len(reads) != 1 || reads[0] != "web.go pageFacts" {
+		t.Fatalf("the headers of a page are read in %v, want once, in web.go pageFacts", reads)
+	}
+	for _, f := range parseSource(t) {
+		for _, d := range f.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Name.Name != "pageFacts" {
+				continue
+			}
+			var guarded bool
+			ast.Inspect(fn, func(n ast.Node) bool {
+				rs, ok := n.(*ast.RangeStmt)
+				if !ok || exprString(rs.X) != "pg.Header" {
+					return true
+				}
+				ast.Inspect(rs.Body, func(m ast.Node) bool {
+					if is, ok := m.(*ast.IfStmt); ok && strings.Contains(types.ExprString(is.Cond), "webHeaderSet[") {
+						guarded = true
+					}
+					return true
+				})
+				return true
+			})
+			if !guarded {
+				t.Error("the range over the headers does not keep a header only when it is in webHeaderSet")
+			}
+			return
+		}
+	}
+	t.Fatal("pageFacts not found")
 }

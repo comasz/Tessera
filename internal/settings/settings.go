@@ -238,6 +238,20 @@ type EnumSettings struct {
 	// service (default 16, between 1 and 100). The count of all of them is kept
 	// too, so a cut shows.
 	MaxCertNames int `json:"max_cert_names"`
+	// HTTPSPorts and HTTPPorts are the ports a web run asks for the front page of
+	// each name found live, over TLS and in plain HTTP (default 443 and 8443 for
+	// TLS, 80 and 8080 for plain HTTP). A run asks https first, in the order
+	// written, then http in the order written, with one GET of / on each and no
+	// more. At most eight ports in all, each one of checks.ports and none listed
+	// twice or in both lists, so a web run cannot become a port sweep. Both lists
+	// empty turn the web run off, which is what to do after emptying checks.ports.
+	HTTPSPorts []int `json:"https_ports"`
+	HTTPPorts  []int `json:"http_ports"`
+	// MaxHeaderChars caps how much of one response header is kept, as text
+	// (default 512, between 16 and 4096). The text is printable ASCII on one line;
+	// what is past the cap is dropped and the cut is marked. The size of the whole
+	// header block is bounded by http.max_header_bytes.
+	MaxHeaderChars int `json:"max_header_chars"`
 }
 
 // CheckSettings are check defaults and thresholds.
@@ -294,6 +308,9 @@ func Default() Settings {
 			ServicePorts:   []int{21, 22, 25, 80, 443, 465, 587, 993, 995, 8080, 8443},
 			MaxBannerChars: 200,
 			MaxCertNames:   16,
+			HTTPSPorts:     []int{443, 8443},
+			HTTPPorts:      []int{80, 8080},
+			MaxHeaderChars: 512,
 		},
 		Checks: CheckSettings{
 			DefaultTier:        authz.TierPassive.String(),
@@ -504,11 +521,16 @@ const (
 	MaxLivenessPorts = 4
 	// MaxServicePorts is the most ports a service run may read on one name.
 	MaxServicePorts = 16
+	// MaxWebPorts is the most ports, over TLS and in plain HTTP together, a web run
+	// may ask for a front page on one name.
+	MaxWebPorts = 8
 
 	minBannerChars = 16
 	maxBannerChars = 1024
 	minCertNames   = 1
 	maxCertNames   = 100
+	minHeaderText  = 16
+	maxHeaderText  = 4096
 )
 
 // validate checks the enumeration settings against the ports the operator
@@ -551,6 +573,34 @@ func (e EnumSettings) validate(allowed []int) error {
 	}
 	if e.MaxCertNames < minCertNames || e.MaxCertNames > maxCertNames {
 		return fmt.Errorf("enum.max_cert_names must be between %d and %d", minCertNames, maxCertNames)
+	}
+	// The web ports are two lists that together are held to the same rules as one:
+	// ports that probing was already allowed to use, none twice (not even once in
+	// each list, since a port is asked for with one scheme), and empty means off.
+	if n := len(e.HTTPSPorts) + len(e.HTTPPorts); n > MaxWebPorts {
+		return fmt.Errorf("enum.https_ports and enum.http_ports must list at most %d ports between them", MaxWebPorts)
+	}
+	// In a fixed order, so the same file always fails with the same message.
+	for _, l := range []struct {
+		name  string
+		ports []int
+	}{{"enum.https_ports", e.HTTPSPorts}, {"enum.http_ports", e.HTTPPorts}} {
+		if err := checkPorts(l.name, l.ports); err != nil {
+			return err
+		}
+		for _, p := range l.ports {
+			if !slices.Contains(allowed, p) {
+				return fmt.Errorf("%s: port %d is not in checks.ports, which lists the ports a probe may connect to", l.name, p)
+			}
+		}
+	}
+	for _, p := range e.HTTPSPorts {
+		if slices.Contains(e.HTTPPorts, p) {
+			return fmt.Errorf("enum.https_ports and enum.http_ports: port %d is listed in both, and a port is asked for with one scheme", p)
+		}
+	}
+	if e.MaxHeaderChars < minHeaderText || e.MaxHeaderChars > maxHeaderText {
+		return fmt.Errorf("enum.max_header_chars must be between %d and %d", minHeaderText, maxHeaderText)
 	}
 	return nil
 }
