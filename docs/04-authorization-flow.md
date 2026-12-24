@@ -247,6 +247,43 @@ Where any of this fails, the step's accounting lists the problem in words made o
 
 The step limits above are all a run needs. A step whose list is empty is off, which is what to do after emptying `checks.ports` to probe nothing: empty all of the liveness, service, https and http lists and the run is a record of three steps that are off and asks nothing. The service and web lists cannot be filled while `liveness_ports` is empty, because those steps ask only about names the liveness check found answering.
 
+### Keeping finished runs
+
+A finished run is kept so that the stages after it read what was found and never ask the network again. A run id is used once in the audit log, so a kept run is the one account of what that run found, and the rules below are about not losing it and not believing a file that is not it.
+
+**One way to write a record.** A run is written as one compact JSON record, with lower-case field names fixed in the code, and read back as untrusted input: the file may have been edited, damaged or planted, and what it says reaches a screen. Reading a record is strict.
+
+- The length of every list is bounded before anything is decoded, by the most the settings allow, so a few megabytes of `{}` cannot become gigabytes of hosts. Nesting deeper than a record nests is refused, and so is a list under a key that has none.
+- An unknown field is refused. So is a key given twice, a key in another case, a value written another way or anything after the record: the record must be exactly the bytes that would be written for the values read, apart from white space between its parts.
+- Every value is checked. States come from the known sets; a name is in the one spelling a run keeps; what a server said is printable ASCII on one line within its limit, and any other text has the shape its cleaner gives it; times are in UTC within the years 1 to 9999; ports and counts are in range; a certificate's names are no more than the settings allow at their highest.
+- The parts must agree. The names the service and web steps took are the live names of the liveness result, in its order, with its origins and sources; every name has the same ports in the same order; a live name says where the connection was accepted and a name that was not live does not; a step that did not run holds nothing; the states of the steps tell one story with the state of the run (the steps that are on run in order until one is stopped, and the rest do not run); and accounting that disagrees with a step's own counts, or has a count outside what the rule allows, must say so in its list of problems, so a record cannot show the log agreeing when its numbers do not.
+- The bounds are the ceilings the settings accept (`enum.max_hosts` at 5000, `enum.max_banner_chars` at 1024 and so on), not the limits in force when the record is read, so lowering a limit later does not make an older record unreadable.
+- A refusal is described in words made of the record's own field names and numbers. It never repeats what the record said, since by then it is untrusted text of any length.
+
+**A run can always be kept.** The checks refuse only what a run could not have produced, and the run takes care to produce nothing they refuse. It does not begin under a warrant or run id that is not plain text of at most 128 characters. A certificate time that is not in a year a record can write is held to the nearest moment that is, which is also what a certificate with no end date says. An address is kept in its shortest form without a zone. A list of disagreements with the audit log is cut at 64, the last entry saying how many were left out. A run the log disagrees with in many ways is the record most worth keeping, so it must not be the one that cannot be.
+
+**Where records live.** `internal/enum/runstore` has a memory store and a directory store that behave alike. A run is named by its warrant id and run id together, because the audit log keeps a count for each pair and the same run id can be used under two warrants. A record is held as the same bytes in both and every read goes through the same checks, so the memory store refuses what the directory store would.
+
+- **Ids never become a path.** A record's file is named for a hash of the two ids, in lower-case hex with an ending of `.json`, and the ids are read from inside the record. An id with slashes, dots or any text at all cannot name another place, and the framing of the two ids in the hash cannot make two pairs share a name.
+- **A record appears whole or not at all, and is never replaced.** It is written to a temporary file in the directory, synced, and then linked to its name, which fails if the name is taken. A second run under the same ids, or a file that is in the way, is refused with `ErrExists` and the file is left as it was. A failed write leaves no temporary file behind and uses up neither the id nor a place.
+- **Nothing is deleted to make room.** A run past `run_store.max_runs` (default 200) is refused with the setting to raise, and so is a record over `run_store.max_run_bytes` (default 16 MiB, line break included). There is no way to remove or edit a record through the store.
+- **A file that is not accepted is left alone.** At the start every file in the directory is read with a size limit and checked. One that is damaged, too big, a link, named for no record, or a valid record under another record's name is not served, not replaced and not deleted: it is listed by `Problems`, in words that do not repeat its content, and the store still opens, so one bad file does not hide the rest. More records than the limit are all kept readable after the limit is lowered, and `Put` refuses another until some are moved out.
+- **Reading is checked again.** `Get` reads the file with a limit, decodes it, checks all of it every time and checks that it holds the run that was asked for. A file edited, swapped for another valid record, removed, or replaced by a link after the store opened is refused with `ErrUnreadable`.
+- **Only the owner.** The directory is made readable by its owner only and so is each record's file, and a directory that other users can write to is refused, since a record put there by someone else would be read as evidence.
+
+The store is not a tamper-proof record. Someone who can write to the directory as its owner can change a record, and the record would still be a valid one. The audit log is the part that is hash-chained and checked: a record carries the number of records the log held for its run, so whatever reads it can compare the two.
+
+```json
+{
+  "run_store": {
+    "max_runs": 200,
+    "max_run_bytes": 16777216
+  }
+}
+```
+
+`max_runs` is between 1 and 10000 and `max_run_bytes` between 64 KiB and 256 MiB. A default run (200 names, eleven service ports) is a few megabytes at most; a run over many more names, or with the limits on kept text at their highest, needs `max_run_bytes` raised, and the refusal says so.
+
 ## Passive lookups at a third-party source
 
 A passive check sends nothing to the target. It asks somebody else, such as a certificate transparency search, what they know about a domain. That is the one case where the transport talks to a host the warrant does not name, so it is narrower than anything else the transport does.

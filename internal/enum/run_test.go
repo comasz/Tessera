@@ -23,7 +23,7 @@ import (
 // the run's accounting has to notice.
 type auditedProber struct {
 	*fakeProber
-	t    *testing.T
+	t    testing.TB
 	log  *authz.AuditLog
 	bind transport.Binding
 	// records says what the log gets for a call that ended in err. Nil means what
@@ -105,13 +105,13 @@ func (a *auditedProber) Page(ctx context.Context, host string, port int, secure 
 
 // runEnv is a prober, its audit log and a run's configuration.
 type runEnv struct {
-	t    *testing.T
+	t    testing.TB
 	sink *authz.MemorySink
 	log  *authz.AuditLog
 	p    *auditedProber
 }
 
-func newRunEnv(t *testing.T) *runEnv {
+func newRunEnv(t testing.TB) *runEnv {
 	t.Helper()
 	sink := &authz.MemorySink{}
 	log := authz.NewAuditLog(sink)

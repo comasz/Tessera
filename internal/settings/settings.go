@@ -61,6 +61,8 @@ type Settings struct {
 	// many at once, which ports tell it that a name is live and which ports it
 	// reads services on.
 	Enum EnumSettings `json:"enum"`
+	// RunStore bounds the finished enumeration runs that are kept.
+	RunStore RunStoreSettings `json:"run_store"`
 	// Checks holds check defaults and thresholds.
 	Checks CheckSettings `json:"checks"`
 }
@@ -255,6 +257,23 @@ type EnumSettings struct {
 	MaxHeaderChars int `json:"max_header_chars"`
 }
 
+// RunStoreSettings bound the store of finished enumeration runs. A run record
+// is read back as untrusted input, so what is stored and how big one record may
+// be are both limited here and not left to the size of the disk.
+type RunStoreSettings struct {
+	// MaxRuns caps how many finished runs the store holds (default 200, between 1
+	// and 10000). A run that would be one more is not stored: nothing is deleted to
+	// make room, because a run record is evidence of what was found at a time. The
+	// error says so, and the operator raises the limit or moves old records out.
+	MaxRuns int `json:"max_runs"`
+	// MaxRunBytes caps the size of one stored run record, as it is written (default
+	// 16 MiB, between 64 KiB and 256 MiB). A bigger record is not stored, and a
+	// file bigger than this is not read back. A default run (200 names, eleven
+	// ports) is a few megabytes at most; a run over many more names, or with the
+	// limits on kept text at their highest, needs this raised.
+	MaxRunBytes int `json:"max_run_bytes"`
+}
+
 // CheckSettings are check defaults and thresholds.
 type CheckSettings struct {
 	// DefaultTier is the tier a new run starts at (default "passive").
@@ -313,6 +332,7 @@ func Default() Settings {
 			HTTPPorts:      []int{80, 8080},
 			MaxHeaderChars: 512,
 		},
+		RunStore: RunStoreSettings{MaxRuns: 200, MaxRunBytes: 16 << 20},
 		Checks: CheckSettings{
 			DefaultTier:        authz.TierPassive.String(),
 			Ports:              []int{21, 22, 25, 80, 443, 465, 587, 993, 995, 8080, 8443},
@@ -407,6 +427,9 @@ func (s Settings) Validate() error {
 		return err
 	}
 	if err := s.Enum.validate(s.Checks.Ports); err != nil {
+		return err
+	}
+	if err := s.RunStore.validate(); err != nil {
 		return err
 	}
 	t, err := authz.ParseTier(s.Checks.DefaultTier)
@@ -604,6 +627,63 @@ func (e EnumSettings) validate(allowed []int) error {
 		return fmt.Errorf("enum.max_header_chars must be between %d and %d", minHeaderText, maxHeaderText)
 	}
 	return nil
+}
+
+// Bounds for the run store.
+const (
+	minStoredRuns     = 1
+	maxStoredRuns     = 10000
+	minStoredRunBytes = 64 << 10
+	maxStoredRunBytes = 256 << 20
+)
+
+func (r RunStoreSettings) validate() error {
+	if r.MaxRuns < minStoredRuns || r.MaxRuns > maxStoredRuns {
+		return fmt.Errorf("run_store.max_runs must be between %d and %d", minStoredRuns, maxStoredRuns)
+	}
+	if r.MaxRunBytes < minStoredRunBytes || r.MaxRunBytes > maxStoredRunBytes {
+		return fmt.Errorf("run_store.max_run_bytes must be between %d and %d", minStoredRunBytes, maxStoredRunBytes)
+	}
+	return nil
+}
+
+// Ceilings are the largest values the settings accept for the limits that bound
+// what an enumeration run keeps. A record of a run is checked against these when
+// it is read back, and not against the limits in force at that moment: the
+// operator may lower a limit after a run was made, and a record that was valid
+// when it was written must stay readable. Nothing larger than a ceiling can have
+// been made under any valid settings.
+type Ceilings struct {
+	// Hosts is the most names one step of a run looks at (enum.max_hosts).
+	Hosts int
+	// LivenessPorts, ServicePorts and WebPorts are the most ports one step asks
+	// about on a name.
+	LivenessPorts, ServicePorts, WebPorts int
+	// ResolvedAddresses is the most addresses one lookup reports
+	// (network.max_resolved_addresses).
+	ResolvedAddresses int
+	// BannerBytes is the most bytes read from a banner (tcp.max_banner_bytes).
+	BannerBytes int
+	// BannerChars, CertNames and HeaderChars are the most characters of banner
+	// text, certificate names and header text a run keeps (enum.max_banner_chars,
+	// enum.max_cert_names, enum.max_header_chars).
+	BannerChars, CertNames, HeaderChars int
+}
+
+// EnumCeilings returns the largest values the settings accept for the limits
+// that bound what a run keeps.
+func EnumCeilings() Ceilings {
+	return Ceilings{
+		Hosts:             maxEnumHosts,
+		LivenessPorts:     MaxLivenessPorts,
+		ServicePorts:      MaxServicePorts,
+		WebPorts:          MaxWebPorts,
+		ResolvedAddresses: maxResolvedAddresses,
+		BannerBytes:       maxBannerCeiling,
+		BannerChars:       maxBannerChars,
+		CertNames:         maxCertNames,
+		HeaderChars:       maxHeaderText,
+	}
 }
 
 // validSourceHost accepts a plain, lower-case DNS host name and nothing else.

@@ -92,32 +92,32 @@ const (
 // what the audit log holds.
 type AuditLine struct {
 	// Action is the label the log uses for the ask, such as "tcp-banner".
-	Action string
+	Action string `json:"action"`
 	// Asked is how many times the step called the prober for it. It is counted at
 	// the prober's door, not read from the step's own counter.
-	Asked int
+	Asked int `json:"asked"`
 	// Recorded is how many records with that action the log gained during the step,
 	// whether the engine allowed or refused the ask.
-	Recorded int
+	Recorded int `json:"recorded"`
 	// TurnedAway is how many of the asks ended in a way that can leave no record:
 	// the rate limit, a request the transport will not build, a record that could
 	// not be written, or the end of the context. Each ask that reached a decision
 	// has exactly one record, so Recorded lies between Asked less TurnedAway and Asked.
-	TurnedAway int
+	TurnedAway int `json:"turned_away"`
 }
 
 // AuditCheck is a step's accounting against the audit log.
 type AuditCheck struct {
 	// Lines has one entry for each kind of ask the step makes, in the order the
 	// step makes them.
-	Lines []AuditLine
+	Lines []AuditLine `json:"lines"`
 	// Rechecks is how many "dns-recheck" records the log gained during the step:
 	// answers refused after the ask was decided because they held an address the
 	// warrant does not permit. Each belongs to a refused ask.
-	Rechecks int
+	Rechecks int `json:"rechecks"`
 	// Problems says, in words written here, where the log and the step disagree.
 	// It is empty when they agree.
-	Problems []string
+	Problems []string `json:"problems"`
 }
 
 // Consistent says the step and the audit log agree.
@@ -125,23 +125,23 @@ func (a AuditCheck) Consistent() bool { return len(a.Problems) == 0 }
 
 // StepInfo is what a run keeps about one step apart from what the step found.
 type StepInfo struct {
-	Name  StepName
-	State StepState
+	Name  StepName  `json:"name"`
+	State StepState `json:"state"`
 	// Why explains every state except StepDone, in words written here.
-	Why string
+	Why string `json:"why"`
 	// StartedAt and EndedAt are the times the step began and ended, in UTC. They are
 	// zero for a step that did not begin.
-	StartedAt time.Time
-	EndedAt   time.Time
+	StartedAt time.Time `json:"started_at"`
+	EndedAt   time.Time `json:"ended_at"`
 	// Audit compares the step with the audit log. It is empty for a step that did
 	// not begin.
-	Audit AuditCheck
+	Audit AuditCheck `json:"audit"`
 }
 
 // Step is one step of a run with what it found.
 type Step[R any] struct {
 	StepInfo
-	Result R
+	Result R `json:"result"`
 }
 
 // Run is the record of one enumeration run: which warrant and run it was, when
@@ -152,22 +152,22 @@ type Step[R any] struct {
 // a target said is in it only as the steps keep it, cleaned and bounded.
 type Run struct {
 	// ID and WarrantID are the run and the warrant the prober was bound to.
-	ID        string
-	WarrantID string
-	Tier      authz.Tier
-	StartedAt time.Time
-	EndedAt   time.Time
-	State     RunState
+	ID        string     `json:"id"`
+	WarrantID string     `json:"warrant_id"`
+	Tier      authz.Tier `json:"tier"`
+	StartedAt time.Time  `json:"started_at"`
+	EndedAt   time.Time  `json:"ended_at"`
+	State     RunState   `json:"state"`
 	// Why says what ended the run, for every state except RunComplete.
-	Why      string
-	Liveness Step[Result]
-	Services Step[ServiceResult]
-	Web      Step[WebResult]
+	Why      string              `json:"why"`
+	Liveness Step[Result]        `json:"liveness"`
+	Services Step[ServiceResult] `json:"services"`
+	Web      Step[WebResult]     `json:"web"`
 	// Records is how many records the audit log holds for the run when it ended,
 	// and Unattributed how many of them fall outside every step: written between
 	// steps or after the last, by something other than the steps.
-	Records      int
-	Unattributed int
+	Records      int `json:"records"`
+	Unattributed int `json:"unattributed"`
 }
 
 // AuditProblems lists everything in which the audit log and the run disagree, the
@@ -313,6 +313,12 @@ func Enumerate(ctx context.Context, p RunProber, audit AuditTally, plan Plan, cf
 	b := p.Binding()
 	if strings.TrimSpace(b.WarrantID) == "" || strings.TrimSpace(b.RunID) == "" {
 		return Run{}, errors.New("enum: the prober is bound to no warrant or no run")
+	}
+	// The ids go into the record, the log and every screen that shows them, and the
+	// record is kept: an id that is not plain text of a sensible length would make a
+	// record that cannot be stored or shown, so the run does not begin.
+	if !validID(b.WarrantID) || !validID(b.RunID) {
+		return Run{}, fmt.Errorf("enum: the prober is bound to a warrant or run id that is not plain text of at most %d characters (no control characters, no line breaks, no spaces at the ends)", maxIDChars)
 	}
 	if n := audit.RunTally(b.WarrantID, b.RunID).Total(); n != 0 {
 		return Run{}, fmt.Errorf("%w (%d records)", ErrRunUsed, n)
@@ -575,5 +581,28 @@ func reconcile(specs []doorSpec, c ledgerCounts, own [doorCount]int, delta authz
 			ac.Problems = append(ac.Problems, "the log gained records with the action "+strconv.Quote(plain(a))+", which this step never asks for")
 		}
 	}
+	// A list of disagreements is for a person to read, and the record of the run is
+	// kept: it is cut at a fixed length, with the number left out, so a run that
+	// the log disagrees with in many ways can still be stored.
+	if n := len(ac.Problems); n > maxProblems {
+		ac.Problems = append(ac.Problems[:maxProblems-1], fmt.Sprintf("and %d more disagreements", n-maxProblems+1))
+	}
 	return ac
 }
+
+// Bounds on the text of a record that is kept.
+const (
+	// maxIDChars is the longest warrant or run id a run is made under.
+	maxIDChars = 128
+	// maxProblems is the most disagreements one step lists, the last of them saying
+	// how many more there were. A real step has a handful: each kind of ask can
+	// disagree in three ways, and the log has few kinds of action.
+	maxProblems = 64
+	// maxProblemChars is the longest text of one disagreement: the longest is the
+	// one that quotes an action label, which is cleaned and cut at maxWhy and may
+	// double in length when quoted.
+	maxProblemChars = 1024
+)
+
+// validID says whether s is usable as a warrant or run id in a record.
+func validID(s string) bool { return s != "" && isPlain(s, maxIDChars, false) }

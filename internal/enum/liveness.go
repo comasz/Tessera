@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -230,7 +231,7 @@ func (c *checker) look(ctx context.Context, t Target) Host {
 	if err != nil {
 		return c.fail(ctx, h, "the lookup", err)
 	}
-	h.Addrs, h.AddrsTruncated = slices.Clone(res.Addrs), res.Truncated
+	h.Addrs, h.AddrsTruncated = reportAddrs(res.Addrs), res.Truncated
 	if len(h.Addrs) == 0 {
 		h.State, h.Why = StateFailed, "the lookup reported no address"
 		return h
@@ -244,7 +245,7 @@ func (c *checker) look(ctx context.Context, t Target) Host {
 		h.Tried = append(h.Tried, port)
 		b, err := c.contact(ctx, t.Name, port)
 		if err == nil {
-			h.State, h.Why, h.Port, h.Addr = StateLive, "", port, b.Addr
+			h.State, h.Why, h.Port, h.Addr = StateLive, "", port, reportAddr(b.Addr)
 			return h
 		}
 		if endsName(err) || ctx.Err() != nil {
@@ -274,6 +275,15 @@ func (c *checker) fail(ctx context.Context, h Host, what string, err error) Host
 		h.State, h.Why = StateFailed, plain(what+" failed: "+err.Error())
 	}
 	return h
+}
+
+// reportAddrs is a copy of the addresses of a lookup, each as reportAddr gives it.
+func reportAddrs(in []netip.Addr) []netip.Addr {
+	out := make([]netip.Addr, len(in))
+	for i, a := range in {
+		out[i] = reportAddr(a)
+	}
+	return out
 }
 
 func noAnswer(ports []int, last error) string {

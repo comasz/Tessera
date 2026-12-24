@@ -85,52 +85,52 @@ func WebHeaderNames() []string { return slices.Clone(webHeaders) }
 // server chose is cleaned, bounded text.
 type HeaderFact struct {
 	// Name is the header's name as the list of kept headers spells it.
-	Name string
+	Name string `json:"name"`
 	// Value is the text of the header's values, each cleaned (printable ASCII on
 	// one line, a run of any other byte one dot) and joined with ", " in the order
 	// the server sent them, at most enum.max_header_chars of it.
-	Value string
+	Value string `json:"value"`
 	// Count is how many times the server sent the header. A header sent twice is
 	// often a finding on its own, so it is not hidden by the join.
-	Count int
+	Count int `json:"count"`
 	// Cut reports that the server said more than Value shows.
-	Cut bool
+	Cut bool `json:"cut"`
 }
 
 // RedirectFact says where a server pointed with a redirect. It is a fact about
 // the server: nothing was requested, looked up or added to a scope because of it.
 type RedirectFact struct {
 	// Status is the redirect status the server answered with.
-	Status int
+	Status int `json:"status"`
 	// Readable reports that the Location was an address that could be read. When
 	// it is not, the fields below are empty.
-	Readable bool
+	Readable bool `json:"readable"`
 	// Scheme, Host, Port and Path say where it points, cleaned and bounded. The
 	// query, the fragment and any credentials are never kept. Port is zero for a
 	// scheme that is not http or https.
-	Scheme string
-	Host   string
-	Port   int
-	Path   string
+	Scheme string `json:"scheme"`
+	Host   string `json:"host"`
+	Port   int    `json:"port"`
+	Path   string `json:"path"`
 	// PathCut reports that the path is longer than what is kept.
-	PathCut bool
+	PathCut bool `json:"path_cut"`
 	// SameName reports that the host is the name that was asked about, so a
 	// redirect that only changes the scheme, the port or the path can be told from
 	// one that leaves the name.
-	SameName bool
+	SameName bool `json:"same_name"`
 }
 
 // WebPage is what a server said to a request for its front page: a fact about
 // one port of one name at one time. The body was never read.
 type WebPage struct {
 	// Status is the status code of the answer, from 100 to 999.
-	Status int
+	Status int `json:"status"`
 	// Proto is the protocol of the answer, such as "HTTP/1.1", as cleaned text.
-	Proto string
+	Proto string `json:"proto"`
 	// Headers are the kept headers the server sent, in the order of WebHeaderNames.
-	Headers []HeaderFact
+	Headers []HeaderFact `json:"headers"`
 	// Redirect is set when the answer is a redirect (301, 302, 303, 307 or 308).
-	Redirect *RedirectFact
+	Redirect *RedirectFact `json:"redirect"`
 }
 
 // Header returns the fact for the named header (compared without regard to case)
@@ -153,48 +153,48 @@ func (p *WebPage) Server() string {
 
 // EndpointResult is what a web run found out about one port of one name.
 type EndpointResult struct {
-	Port int
+	Port int `json:"port"`
 	// Secure says the page was asked for over TLS, so the port is a TLS port in
 	// the settings' words, whatever is really behind it.
-	Secure bool
-	State  WebState
+	Secure bool     `json:"secure"`
+	State  WebState `json:"state"`
 	// Why explains every state except a plain answer, in words written here.
-	Why string
+	Why string `json:"why"`
 	// Page is set for an answered port and only then.
-	Page *WebPage
+	Page *WebPage `json:"page"`
 }
 
 // HostWeb is what a web run found out about one name.
 type HostWeb struct {
 	// Name, Origin and Sources are as they are in the Host the name came from.
-	Name    string
-	Origin  Origin
-	Sources []discovery.Source
+	Name    string             `json:"name"`
+	Origin  Origin             `json:"origin"`
+	Sources []discovery.Source `json:"sources"`
 	// Endpoints has one entry for each port the run was set to ask, in that order.
 	// One the run did not reach is in it as WebNotChecked.
-	Endpoints []EndpointResult
+	Endpoints []EndpointResult `json:"endpoints"`
 	// CheckedAt is when the check of this name ended, in UTC. It is zero for a name
 	// none of whose ports was reached.
-	CheckedAt time.Time
+	CheckedAt time.Time `json:"checked_at"`
 }
 
 // WebResult is what a web run found.
 type WebResult struct {
 	// Hosts is one entry per live name taken, in the order of the liveness result.
-	Hosts []HostWeb
+	Hosts []HostWeb `json:"hosts"`
 	// Cut counts the live names left out because a run may look at no more than
 	// enum.max_hosts of them. Nothing was asked about them.
-	Cut int
+	Cut int `json:"cut"`
 	// NotLive counts the hosts of the liveness result that were not live. They are
 	// not asked about.
-	NotLive int
+	NotLive int `json:"not_live"`
 	// Invalid counts the live names that are not a plain host name or address.
-	Invalid int
+	Invalid int `json:"invalid"`
 	// Requests counts the pages the run asked the transport for. It counts what was
 	// asked for, not what was recorded: a request turned away before a decision (a
 	// form of name or a port the transport never accepts, or the rate limit) writes
 	// no audit record, and a refusal after a decision writes a second one.
-	Requests int
+	Requests int `json:"requests"`
 }
 
 // Count says how many endpoints, over all names, are in the given state.

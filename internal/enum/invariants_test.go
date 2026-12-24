@@ -46,6 +46,9 @@ func TestThePackageImportsNothingThatReachesANetwork(t *testing.T) {
 	allowed := map[string]bool{
 		"context": true, "errors": true, "fmt": true, "net/netip": true, "slices": true, "strconv": true,
 		"strings": true, "sync": true, "sync/atomic": true, "time": true, "unicode": true,
+		// The stored form of a run is read and written here, from and to bytes: it
+		// is the store, in another package, that touches a file.
+		"bytes": true, "encoding/json": true, "io": true, "math": true, "unicode/utf8": true,
 		"github.com/comasz/tessera/internal/authz":     true,
 		"github.com/comasz/tessera/internal/discovery": true,
 		"github.com/comasz/tessera/internal/settings":  true,
@@ -105,7 +108,9 @@ func TestOfTheEngineOnlyTheReasonsTheTierAndTheReadsOfTheLogAreUsed(t *testing.T
 	// many records the log holds for a run is all the package does with authz. It
 	// never builds a warrant, an engine, a request or an approval, and it holds the
 	// log only as something to read a tally from: nothing here can append to it.
-	want := "ActionDNSRecheck,AuditLog,ErrAddressNotPermitted,ErrAuditWrite,ErrOutOfScope,RunTally,Scope,Tier"
+	// Tier and TierActiveSafe: the record check says a run is made at active-safe
+	// or above, and never reads a tier from anywhere but the prober.
+	want := "ActionDNSRecheck,AuditLog,ErrAddressNotPermitted,ErrAuditWrite,ErrOutOfScope,RunTally,Scope,Tier,TierActiveSafe"
 	if got := strings.Join(used(t, "authz"), ","); got != want {
 		t.Errorf("uses authz.{%s}, want authz.{%s}", got, want)
 	}
@@ -113,9 +118,10 @@ func TestOfTheEngineOnlyTheReasonsTheTierAndTheReadsOfTheLogAreUsed(t *testing.T
 
 func TestOfTimeOnlyTheClockIsUsed(t *testing.T) {
 	// No sleeping, no timers, no deadlines: a run waits for nothing but the
-	// transport, which has its own limits.
-	if got := strings.Join(used(t, "time"), ","); got != "Now,Time" {
-		t.Errorf("uses time.{%s}, want time.{Now,Time}", got)
+	// transport, which has its own limits. Date, January, December and UTC are
+	// the first and last moment a record can write, and the zone its times are in.
+	if got := strings.Join(used(t, "time"), ","); got != "Date,December,January,Now,Time,UTC" {
+		t.Errorf("uses time.{%s}, want time.{Date,December,January,Now,Time,UTC}", got)
 	}
 }
 
@@ -458,22 +464,32 @@ func TestThereIsOnePoolOfWorkersAndNothingElseRunsInTheBackground(t *testing.T) 
 }
 
 func TestNothingInThePackageBuildsAWarrantOrReadsAResolvedAddressAsAPermit(t *testing.T) {
-	// A report of addresses is stored and never passed on: the only uses of the
-	// Addrs field are the copy into the host and the length check before contact.
+	// A report of addresses is stored and never passed on. The uses of the Addrs
+	// field are the copy into the host and the length check before contact, in the
+	// liveness check, and the check of a stored record's shape, which only looks at
+	// what is there. Each is named by the function it is in, so a new one has to
+	// change this list.
 	var uses []string
 	for name, f := range parseSource(t) {
-		ast.Inspect(f, func(n ast.Node) bool {
-			if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "Addrs" {
-				uses = append(uses, name+":"+exprString(sel.X))
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok {
+				continue
 			}
-			return true
-		})
+			ast.Inspect(fd, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "Addrs" {
+					uses = append(uses, name+":"+fd.Name.Name+":"+exprString(sel.X))
+				}
+				return true
+			})
+		}
 	}
 	sort.Strings(uses)
-	// liveness.go: res.Addrs (cloned into the host), h.Addrs (assigned, length-checked);
-	// host.go and plan.go declare or mention none beyond the field itself.
-	if got := strings.Join(uses, ","); got != "liveness.go:h,liveness.go:h,liveness.go:res" {
-		t.Errorf("Addrs is used at %s: a reported address must not feed a decision or a contact", got)
+	// liveness.go: res.Addrs (copied into the host), h.Addrs (assigned, length-checked);
+	// record.go: h.Addrs, in the check of a stored host, which counts and parses them.
+	want := "liveness.go:look:h,liveness.go:look:h,liveness.go:look:res,record.go:liveHost:h,record.go:liveHost:h,record.go:liveHost:h"
+	if got := strings.Join(uses, ","); got != want {
+		t.Errorf("Addrs is used at %s, want %s: a reported address must not feed a decision or a contact", got, want)
 	}
 }
 
