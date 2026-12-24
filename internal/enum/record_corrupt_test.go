@@ -427,6 +427,64 @@ func corruptions() []corruption {
 	add("web.result.hosts.endpoints.page.redirect.same_name", "true for a host that is not the name", func(r *Run) {
 		redirect(r).Host = "other.example.com"
 	}, rd+".same_name")
+	// The edges of each bound, and each rule on its own: a table of changes that all
+	// break something is not enough to show that every rule is there.
+	add("started_at", "year 0", func(r *Run) { r.StartedAt = time.Date(0, 12, 31, 0, 0, 0, 0, time.UTC) }, "started_at")
+	add("liveness.result.hosts.tried", "port 65536", func(r *Run) { r.Liveness.Result.Hosts[0].Tried = []int{65536} }, "liveness.result.hosts[0].tried[0]")
+	add("services.result.hosts.ports.port", "port 65536", func(r *Run) {
+		for i := range r.Services.Result.Hosts {
+			r.Services.Result.Hosts[i].Ports[0].Port = 65536
+		}
+	}, "services.result.hosts[0].ports[0].port")
+	add("web.result.hosts.endpoints.port", "port 65536", func(r *Run) {
+		for i := range r.Web.Result.Hosts {
+			r.Web.Result.Hosts[i].Endpoints[0].Port = 65536
+		}
+	}, "web.result.hosts[0].endpoints[0].port")
+	add("liveness.result.hosts.port", "a live name with no port tried", func(r *Run) { r.Liveness.Result.Hosts[1].Tried = nil }, "is not the last port tried")
+	add("liveness.state", "off while only the web step is on", func(r *Run) {
+		r.Liveness.State, r.Liveness.Why, r.Liveness.StartedAt, r.Liveness.EndedAt, r.Liveness.Audit, r.Liveness.Result = StepOff, "off", time.Time{}, time.Time{}, AuditCheck{}, Result{}
+		r.Services.State, r.Services.Why, r.Services.StartedAt, r.Services.EndedAt, r.Services.Audit, r.Services.Result = StepOff, "off", time.Time{}, time.Time{}, AuditCheck{}, ServiceResult{}
+	}, "off while a step that depends on it is not")
+	add("liveness.state", "off while only the service step is on", func(r *Run) {
+		r.Liveness.State, r.Liveness.Why, r.Liveness.StartedAt, r.Liveness.EndedAt, r.Liveness.Audit, r.Liveness.Result = StepOff, "off", time.Time{}, time.Time{}, AuditCheck{}, Result{}
+		r.Web.State, r.Web.Why, r.Web.StartedAt, r.Web.EndedAt, r.Web.Audit, r.Web.Result = StepOff, "off", time.Time{}, time.Time{}, AuditCheck{}, WebResult{}
+	}, "off while a step that depends on it is not")
+	addFrom("liveness", "services.audit.problems", "a problem for a step that did not run", func(r *Run) { r.Services.Audit.Problems = []string{"x"} }, "services.audit")
+	add("liveness.audit.lines.recorded", "fewer than were asked less those turned away, and no problem says so", func(r *Run) {
+		l := &r.Liveness.Audit.Lines[0]
+		l.Recorded = l.Asked - l.TurnedAway - 1
+	}, "names no problem")
+	add("services.result.hosts.ports", "fewer ports than the first name's", func(r *Run) { r.Services.Result.Hosts[2].Ports = nil }, "does not list the same ports as the first name")
+	add("services.result.hosts.ports.port", "a port listed twice", func(r *Run) {
+		for i := range r.Services.Result.Hosts {
+			h := &r.Services.Result.Hosts[i]
+			h.Ports = append(h.Ports, PortResult{Port: 443, State: PortNotChecked, Why: "x"})
+		}
+	}, "is a port listed before")
+	add("services.result.hosts.ports.service.banner", "one character over the most a banner keeps", func(r *Run) {
+		s := r.Services.Result.Hosts[1].Ports[0].Service
+		s.Banner, s.BannerBytes = tooLong(settings.EnumCeilings().BannerChars+1), 5000
+	}, svc+".banner")
+	add("services.result.hosts.ports.service.banner", "one more than the bytes it was made from", func(r *Run) {
+		s := r.Services.Result.Hosts[1].Ports[0].Service
+		s.Banner, s.BannerBytes = "abcd", 3
+	}, "is longer than the bytes it was made from")
+	add("services.result.hosts.ports.service.tls.version", "one character over", func(r *Run) {
+		r.Services.Result.Hosts[0].Ports[0].Service.TLS.Version = tooLong(maxVersionText + 1)
+	}, tlsP+".version")
+	add("services.result.hosts.ports.service.tls.certificate.names_total", "one less than the names kept", func(r *Run) {
+		c := cert(r)
+		c.NamesTotal = len(c.Names) - 1
+	}, "is less than the names kept")
+	add("web.result.hosts.endpoints.port", "not the first name's port with the same scheme", func(r *Run) { r.Web.Result.Hosts[2].Endpoints[0].Port = 8443 }, "web.result.hosts[2].endpoints[0].port")
+	add("web.result.hosts.endpoints.page.headers.name", "a header that is not kept, in the place of one that is", func(r *Run) { page(r).Headers[0].Name = "X-Unlisted" }, "is not one of the headers a run keeps")
+	add("web.result.hosts.endpoints.page.redirect.scheme", "a scheme on a redirect that points nowhere readable", func(r *Run) {
+		r.Web.Result.Hosts[3].Endpoints[1].Page.Redirect = &RedirectFact{Status: 302, Scheme: "https"}
+	}, "says where an unreadable address points")
+	add("web.result.hosts.endpoints.page.redirect.same_name", "true for a redirect that points nowhere readable", func(r *Run) {
+		r.Web.Result.Hosts[3].Endpoints[1].Page.Redirect = &RedirectFact{Status: 302, SameName: true}
+	}, "says where an unreadable address points")
 	return cs
 }
 

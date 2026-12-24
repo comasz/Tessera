@@ -78,12 +78,13 @@ func EncodeRun(r Run) ([]byte, error) {
 	return b, nil
 }
 
-// DecodeRun reads a run from its stored form, which may end in one line break.
-// See the notes above for what it refuses.
+// DecodeRun reads a run from its stored form. White space between and after its
+// parts is ignored, so a record that ends in a line break, as a file does, or that
+// a formatter has laid out is still the record. See the notes above for what else
+// it refuses.
 func DecodeRun(data []byte) (Run, error) { return decodeRun(data, settings.EnumCeilings()) }
 
 func decodeRun(data []byte, c settings.Ceilings) (Run, error) {
-	data = bytes.TrimSuffix(data, []byte("\n"))
 	if err := scanShape(data, c); err != nil {
 		return Run{}, err
 	}
@@ -111,10 +112,12 @@ func decodeRun(data []byte, c settings.Ceilings) (Run, error) {
 	return r, nil
 }
 
-// maxRecordDepth is how deeply a record nests: a run holds a step, which holds a
-// result, a list of hosts, a host, a list of ports, a port, a service and a
-// certificate. Anything deeper is not a record.
-const maxRecordDepth = 12
+// maxRecordDepth is how deeply a record nests, counting the record itself: a run
+// holds a step, which holds a result, a list of hosts, a host, a list of ports, a
+// port, a service, a TLS summary, a certificate and a list of names. That is the
+// deepest part of it, and anything deeper is not a record. A change to the shape
+// of a record that nests it further fails the tests until this is raised.
+const maxRecordDepth = 11
 
 // scanShape reads the tokens of a record before it is decoded and refuses one
 // that is nested too deeply or holds a list longer than the longest that list can
@@ -342,10 +345,8 @@ func (v *recordCheck) maybe(path string, t time.Time, set bool) {
 }
 
 func (v *recordCheck) sources(path string, in []discovery.Source) {
-	if len(in) > maxSources {
-		v.fail(path, "lists more sources than there are")
-		return
-	}
+	// Sorted and listed once, so a list longer than the number of sources there are
+	// cannot pass; the length is bounded before decoding (see scanShape).
 	for i, s := range in {
 		if !s.Known() {
 			v.fail(idx(path, i), "is not a source Tessera knows")

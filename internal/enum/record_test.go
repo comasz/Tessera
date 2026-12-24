@@ -390,6 +390,23 @@ func TestTheSizeOfEveryListIsBoundedBeforeAnythingIsDecoded(t *testing.T) {
 	}
 }
 
+func TestNestingIsRefusedOnlyBeyondTheDeepestARecordNests(t *testing.T) {
+	// The deepest part of a record is the list of names of a certificate, eleven
+	// levels down, and the record that has it is read (see the round trip). One level
+	// more is refused before anything is decoded; a record exactly as deep as the
+	// limit is not refused for its depth.
+	nest := func(n int) string { return strings.Repeat(`{"liveness":`, n-1) + "{}" + strings.Repeat("}", n-1) }
+	if _, err := DecodeRun([]byte(nest(maxRecordDepth))); err == nil || strings.Contains(err.Error(), "nested") {
+		t.Errorf("%d levels: got %v, want a refusal that is not about depth", maxRecordDepth, err)
+	}
+	if _, err := DecodeRun([]byte(nest(maxRecordDepth + 1))); err == nil || !strings.Contains(err.Error(), "nested") {
+		t.Errorf("%d levels: got %v, want a refusal of the depth", maxRecordDepth+1, err)
+	}
+	if maxRecordDepth != 11 {
+		t.Errorf("the limit is %d: the deepest part of a record is 11 levels down", maxRecordDepth)
+	}
+}
+
 func TestADeeplyNestedOrHugeRecordIsRefusedWithoutBuildingIt(t *testing.T) {
 	deep := strings.Repeat(`{"liveness":`, 5000) + "1" + strings.Repeat("}", 5000)
 	if _, err := DecodeRun([]byte(deep)); err == nil || !strings.Contains(err.Error(), "nested") {
@@ -582,5 +599,69 @@ func TestTheLongestDisagreementThatQuotesAnActionStillFits(t *testing.T) {
 	}
 	if _, err := DecodeRun(encoded(t, run)); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestEachWayToWriteARecordAnotherWayIsRefusedForItsOwnReason(t *testing.T) {
+	good := string(encoded(t, richRun(t)))
+	for name, tc := range map[string]struct{ bad, want string }{
+		"an unknown key":            {strings.Replace(good, `{"id":`, `{"extra":1,"id":`, 1), "has a field that a record does not have"},
+		"a second record":           {good + good, "there is more after the record"},
+		"junk after the record":     {good + " x", "not valid JSON"},
+		"a key twice":               {strings.Replace(good, `{"id":`, `{"id":"x","id":`, 1), "not written the way"},
+		"a key in capitals":         {strings.Replace(good, `"warrant_id"`, `"WARRANT_ID"`, 1), "not written the way"},
+		"keys in another order":     {`{"warrant_id":"w-1",` + strings.TrimPrefix(good, `{`), "not written the way"},
+		"an empty record":           {"", "cut off or empty"},
+		"a record cut off":          {good[:len(good)/2], "cut off"},
+		"a value of the wrong kind": {strings.Replace(good, `"cut":0`, `"cut":"0"`, 1), "wrong kind"},
+		"text that is not JSON":     {"not json", "not valid JSON"},
+	} {
+		if tc.bad == good {
+			t.Errorf("%s: the edit changed nothing", name)
+			continue
+		}
+		if _, err := DecodeRun([]byte(tc.bad)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: got %v, want a refusal that says %q", name, err, tc.want)
+		}
+	}
+}
+
+func TestTheListOfDisagreementsIsCutExactlyAtTheLimitAndSaysHowManyWereLeftOut(t *testing.T) {
+	// n actions the step never asks for each make one disagreement. Up to the limit
+	// they are all listed; one past it, the last place says that two are not shown
+	// (the one it replaced and the one past the limit).
+	for _, tc := range []struct {
+		foreign  int
+		listed   int
+		lastWord string
+	}{
+		{0, 0, ""},
+		{maxProblems - 1, maxProblems - 1, ""},
+		{maxProblems, maxProblems, ""},
+		{maxProblems + 1, maxProblems, "and 2 more disagreements"},
+		{maxProblems + 36, maxProblems, "and 37 more disagreements"},
+		{500, maxProblems, "and 437 more disagreements"},
+	} {
+		log := authz.NewAuditLog(&authz.MemorySink{})
+		for i := range tc.foreign {
+			if _, err := log.Append(authz.Entry{
+				WarrantID: "w", RunID: "r", Action: fmt.Sprintf("foreign-%04d", i), Target: "x",
+				Tier: "active-safe", Outcome: authz.OutcomeAllowed,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		specs := []doorSpec{{doorResolve, transport.ActionResolve}}
+		ac := reconcile(specs, ledgerCounts{}, [doorCount]int{}, log.RunTally("w", "r"))
+		if len(ac.Problems) != tc.listed {
+			t.Errorf("%d foreign actions: %d problems listed, want %d", tc.foreign, len(ac.Problems), tc.listed)
+			continue
+		}
+		if tc.lastWord != "" && ac.Problems[len(ac.Problems)-1] != tc.lastWord {
+			t.Errorf("%d foreign actions: the last place says %q, want %q", tc.foreign, ac.Problems[len(ac.Problems)-1], tc.lastWord)
+		}
+		if tc.lastWord == "" && tc.listed > 0 && strings.Contains(ac.Problems[len(ac.Problems)-1], "more disagreements") {
+			t.Errorf("%d foreign actions: a list that fits was cut", tc.foreign)
+		}
 	}
 }

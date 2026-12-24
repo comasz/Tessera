@@ -224,6 +224,31 @@ func TestAFileThatIsNotAGoodRecordIsListedLeftAloneAndNeverServed(t *testing.T) 
 			t.Errorf("a problem that is not plain: %+v", p)
 		}
 	}
+	// Each file is refused for its own reason, said in words, and a file that is not
+	// named for a record is not even read.
+	notARecord := "is not a record: a record is named for a hash"
+	reasons := map[string]string{
+		"README.txt":                         notARecord,
+		"run-1.json":                         notARecord,
+		strings.Repeat("A", 64) + ".json":    notARecord,
+		strings.Repeat("a", 63) + ".json":    notARecord,
+		strings.Repeat("b", 64) + ".json":    "not a plain file",
+		copyName:                             "not under the name its ids give it",
+		recordName("w-1", "empty") + ".json": "cut off or empty",
+		recordName("w-1", "cut") + ".json":   "cut off",
+	}
+	if runtime.GOOS != "windows" {
+		reasons[strings.Repeat("c", 64)+".json"] = "not a plain file"
+	}
+	byFile := map[string]string{}
+	for _, p := range probs {
+		byFile[p.File] = p.Why
+	}
+	for file, want := range reasons {
+		if why, ok := byFile[file]; !ok || !strings.Contains(why, want) {
+			t.Errorf("%s: listed as %q, want a reason that says %q", file, why, want)
+		}
+	}
 
 	// Nothing the store did changed or removed a file it did not accept.
 	for p, b := range untouched {
@@ -261,18 +286,22 @@ func TestARecordEditedAfterTheStoreOpenedIsNotBelievedWhenItIsRead(t *testing.T)
 	}
 	other := aRun(t, "w-1", "other", epoch, 2)
 	otherData, _ := enum.EncodeRun(other)
+	// The same run id under another warrant is another run, and a file swapped for it
+	// is not the run that was asked for.
+	elsewhereData, _ := enum.EncodeRun(aRun(t, "w-2", "run-1", epoch, 2))
 
 	for name, tc := range map[string]struct {
 		content []byte
 		want    string
 	}{
-		"a field changed":             {bytes.Replace(good, []byte(`"live"`), []byte(`"dead"`), 1), "state"},
-		"a name made unplain":         {bytes.Replace(good, []byte(`"n0.example.com"`), []byte(`"N0.example.com"`), 1), "name"},
-		"cut short":                   {good[:len(good)-30], "cut off"},
-		"another valid record":        {append(otherData, '\n'), "another run"},
-		"the same with more behind":   {append(bytes.Clone(good), "{}"...), "after the record"},
-		"nothing":                     {nil, "cut off or empty"},
-		"bigger than a record may be": {bytes.Repeat([]byte(" "), 1<<20+1), "run_store.max_run_bytes"},
+		"a field changed":                  {bytes.Replace(good, []byte(`"live"`), []byte(`"dead"`), 1), "state"},
+		"a name made unplain":              {bytes.Replace(good, []byte(`"n0.example.com"`), []byte(`"N0.example.com"`), 1), "name"},
+		"cut short":                        {good[:len(good)-30], "cut off"},
+		"another valid record":             {append(otherData, '\n'), "another run"},
+		"the same run id, another warrant": {append(elsewhereData, '\n'), "another run"},
+		"the same with more behind":        {append(bytes.Clone(good), "{}"...), "after the record"},
+		"nothing":                          {nil, "cut off or empty"},
+		"bigger than a record may be":      {bytes.Repeat([]byte(" "), 1<<20+1), "run_store.max_run_bytes"},
 	} {
 		if err := writeFile(path, tc.content); err != nil {
 			t.Fatal(err)
@@ -467,3 +496,55 @@ func writeFile(p string, b []byte) error { return os.WriteFile(p, b, 0o600) } //
 // chmod changes the mode of a directory the test made, to make it unwritable or
 // writable by others and back.
 func chmod(p string, m os.FileMode) error { return os.Chmod(p, m) } //nolint:gosec // a directory the test made
+
+func TestAFileMuchBiggerThanTheLimitIsNeverReadIntoMemory(t *testing.T) {
+	// The size of a file is the file's to say, so the read is bounded, not the check
+	// after it: a sparse file of 128 MiB must cost about what the limit does.
+	const big = 128 << 20
+	limit := Limits{MaxRuns: 5, MaxRunBytes: 1 << 20}
+	sparse := func(path string) {
+		f, err := os.Create(path) //nolint:gosec // a path in the test's own directory
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(big); err != nil {
+			t.Skipf("the file system cannot make a sparse file of this size: %v", err)
+		}
+		_ = f.Close()
+	}
+	allocated := func(fn func()) uint64 {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		fn()
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	const most = 16 << 20
+
+	dir := t.TempDir()
+	sparse(filepath.Join(dir, recordName("w-1", "huge")+".json"))
+	var f *File
+	if n := allocated(func() { f = openIn(t, dir, limit) }); n > most {
+		t.Errorf("opening a store with a 128 MiB file allocated %d MiB", n>>20)
+	}
+	if p := f.Problems(); len(p) != 1 || !strings.Contains(p[0].Why, "bigger than a record may be") {
+		t.Errorf("problems: %+v", p)
+	}
+
+	// And a record that grows after the store opened.
+	dir = t.TempDir()
+	g := openIn(t, dir, limit)
+	path := storedAs(t, g, dir, aRun(t, "w-1", "run-1", epoch, 1))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	sparse(path)
+	var err error
+	if n := allocated(func() { _, err = g.Get("w-1", "run-1") }); n > most {
+		t.Errorf("reading a record that grew to 128 MiB allocated %d MiB", n>>20)
+	}
+	if !errors.Is(err, ErrUnreadable) || !strings.Contains(err.Error(), "run_store.max_run_bytes") {
+		t.Errorf("got %v", err)
+	}
+}
