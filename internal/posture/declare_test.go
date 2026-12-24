@@ -1,6 +1,7 @@
 package posture
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -237,5 +238,37 @@ func TestEveryStepOfARunHasATierAndNoneIsBelowActiveSafe(t *testing.T) {
 	}
 	if len(needTier) != 3 {
 		t.Errorf("the table holds %d steps, a run has three", len(needTier))
+	}
+}
+
+func TestAReportCanBeChangedWithoutChangingWhatTheRegistryDeclares(t *testing.T) {
+	// Every place a declaration leaves the registry (the results of a run, whether the
+	// check ran, was skipped, was refused or was not reached, and the list of
+	// declarations) hands out a copy.
+	run := sampleRun(t)
+	run.Web = enum.Step[enum.WebResult]{StepInfo: enum.StepInfo{Name: enum.StepWeb, State: enum.StepOff}}
+	run.Records -= 4
+	dec := &fakeDecider{err: func(r authz.CheckRequest) error {
+		switch r.Check {
+		case "refused":
+			return authz.ErrTierTooHigh
+		case "stops":
+			return authz.ErrNotActive
+		}
+		return nil
+	}}
+	r := newRegistry(t, dec, newCheck("ran", enum.StepServices, enum.StepLiveness), newCheck("skipped", enum.StepWeb, enum.StepServices),
+		newCheck("refused", enum.StepServices, enum.StepLiveness), newCheck("stops", enum.StepServices, enum.StepLiveness), newCheck("never", enum.StepServices, enum.StepLiveness))
+	want := r.Declarations()
+	rep, err := r.Run(t.Context(), run)
+	if !errors.Is(err, ErrStopped) || states(rep) != "ran=ran skipped=skipped refused=refused stops=refused never=not-run" {
+		t.Fatalf("%v %s", err, states(rep))
+	}
+	for i := range rep.Results {
+		rep.Results[i].Declaration.Needs[0] = "changed"
+		rep.Results[i].Declaration.Name = "changed"
+	}
+	if got := r.Declarations(); !reflect.DeepEqual(got, want) {
+		t.Errorf("changing a report changed the registry: %+v", got)
 	}
 }

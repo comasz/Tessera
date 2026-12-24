@@ -31,7 +31,7 @@ func indexOf(view enum.Run) index {
 		}
 	}
 	for _, h := range view.Liveness.Result.Hosts {
-		add(h.Name, h.Port)
+		// The port that answered is the last one tried, so the ports tried are all of them.
 		add(h.Name, h.Tried...)
 	}
 	for _, h := range view.Services.Result.Hosts {

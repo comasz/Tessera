@@ -315,3 +315,54 @@ func TestAnObservationCannotBeMadeAboutANameOrPortOnlyAnUndeclaredStepKnows(t *t
 		t.Errorf("liveness: %+v", r)
 	}
 }
+
+func TestTheNamesTheEngineIsAskedAboutAreEveryNameInAnyStepSortedOnce(t *testing.T) {
+	// A valid record holds the same names in every step (the later steps are of the
+	// names the first found live), but the engine must be asked about every name the
+	// record holds, so the function reads each step and does not lean on that. Built
+	// by hand, without the record's own checks, to show it.
+	var run enum.Run
+	run.Liveness.Result.Hosts = []enum.Host{{Name: "m.example.com"}, {Name: "a.example.com"}, {Name: "m.example.com"}}
+	run.Services.Result.Hosts = []enum.HostServices{{Name: "s.example.com"}, {Name: "a.example.com"}}
+	run.Web.Result.Hosts = []enum.HostWeb{{Name: "w.example.com"}, {Name: "a.example.com"}}
+	want := []string{"a.example.com", "m.example.com", "s.example.com", "w.example.com"}
+	if got := names(run); !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if got := names(enum.Run{}); len(got) != 0 {
+		t.Errorf("an empty run holds names %v", got)
+	}
+}
+
+func TestTheIndexHoldsTheNamesAndPortsOfTheStepsInTheViewAndNothingElse(t *testing.T) {
+	var view enum.Run
+	view.Liveness.Result.Hosts = []enum.Host{
+		{Name: "live.example.com", Port: 80, Tried: []int{443, 80}},
+		{Name: "dead.example.com", Tried: []int{443}},
+		{Name: "none.example.com"},
+	}
+	view.Services.Result.Hosts = []enum.HostServices{{Name: "svc.example.com", Ports: []enum.PortResult{{Port: 22}, {Port: 25}}}, {Name: "bare-svc.example.com"}}
+	view.Web.Result.Hosts = []enum.HostWeb{{Name: "web.example.com", Endpoints: []enum.EndpointResult{{Port: 8443}, {Port: 8080}}}, {Name: "bare-web.example.com"}}
+	x := indexOf(view)
+	want := map[string][]int{
+		"live.example.com": {80, 443}, "dead.example.com": {443}, "none.example.com": nil,
+		"svc.example.com": {22, 25}, "web.example.com": {8080, 8443}, "bare-svc.example.com": nil, "bare-web.example.com": nil,
+	}
+	if len(x) != len(want) {
+		t.Errorf("the index holds %d names, want %d: %v", len(x), len(want), x)
+	}
+	for name, ports := range want {
+		set, ok := x[name]
+		if !ok || len(set) != len(ports) {
+			t.Errorf("%s: %v", name, set)
+		}
+		for _, p := range ports {
+			if !set[p] {
+				t.Errorf("%s: port %d missing", name, p)
+			}
+		}
+	}
+	if len(indexOf(enum.Run{})) != 0 {
+		t.Error("an empty view has names")
+	}
+}

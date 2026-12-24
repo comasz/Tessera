@@ -130,9 +130,14 @@ func declare(c Check) (d Declaration, err error) {
 			d, err = Declaration{}, errors.New("the check stopped unexpectedly while declaring itself")
 		}
 	}()
-	d = c.Declare()
+	return c.Declare().copy(), nil
+}
+
+// copy returns the declaration with a list of steps of its own, so that what is
+// handed out can be changed without changing the registry's copy.
+func (d Declaration) copy() Declaration {
 	d.Needs = slices.Clone(d.Needs)
-	return d, nil
+	return d
 }
 
 // validate holds a declaration to the rules. The words never quote the declaration.
@@ -189,8 +194,7 @@ func checkName(n string) error {
 func (r *Registry) Declarations() []Declaration {
 	out := make([]Declaration, len(r.checks))
 	for i, e := range r.checks {
-		out[i] = e.decl
-		out[i].Needs = slices.Clone(e.decl.Needs)
+		out[i] = e.decl.copy()
 	}
 	return out
 }
@@ -244,7 +248,7 @@ func (r *Registry) Run(ctx context.Context, run enum.Run) (Report, error) {
 
 func notRun(d Declaration, cause error) CheckResult {
 	return CheckResult{
-		Declaration: d,
+		Declaration: d.copy(),
 		State:       CheckNotRun,
 		Why:         "the checks stopped before this one was reached: " + clean(cause.Error(), maxWhy-60),
 	}
@@ -254,7 +258,7 @@ func notRun(d Declaration, cause error) CheckResult {
 // checks cannot go on, or nil.
 func (r *Registry) runOne(run enum.Run, held []string, e entry) (CheckResult, error) {
 	d := e.decl
-	res := CheckResult{Declaration: d}
+	res := CheckResult{Declaration: d.copy()}
 	missing, incomplete := stepsOf(run, d.Needs)
 	if missing != "" {
 		res.State, res.Why = CheckSkipped, missing
