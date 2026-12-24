@@ -284,6 +284,48 @@ The store is not a tamper-proof record. Someone who can write to the directory a
 
 `max_runs` is between 1 and 10000 and `max_run_bytes` between 64 KiB and 256 MiB. A default run (200 names, eleven service ports) is a few megabytes at most; a run over many more names, or with the limits on kept text at their highest, needs `max_run_bytes` raised, and the refusal says so.
 
+## Posture checks
+
+A posture check reads a finished run and says what it saw. It sends nothing: it has no prober, no network and no clock, and what it is given is a copy of a record. It is still an action under a warrant, so it goes through the same kind of decision as a request, with one audit record, before it is called.
+
+**A check says what it is.** Every check declares a name (lower-case words joined by hyphens, at most 40 characters), a tier and the steps of a run it reads (`liveness`, `services`, `web`). The registry reads the declaration once, when it is built, and keeps its own copy, so a check cannot say one thing then and another later. A registry with a declaration that breaks a rule is refused when it is built, not when it is needed.
+
+**The tier is held to the evidence.** Every step of a run is the result of active-safe asks, so a check that reads any of them is at least active-safe, and a declaration of passive is refused: a check cannot call its evidence less intrusive than it was. The intrusive tier is refused too. It takes an approval from the operator for one run, and a check over a stored record has none to give; nothing in the registry takes an approval or could make one. The registry has no way to raise a tier or to widen what a warrant covers.
+
+**A check is decided, and recorded, once.** Before a check is called the registry asks the engine about it, and the engine writes one record, allowed or refused, before it answers. If the record cannot be written the check is refused, so no check runs without a record of it. The record says what the action was about:
+
+| Field | Value |
+| --- | --- |
+| `action` | `posture-check` |
+| `target` | the check's name |
+| `warrant_id`, `run_id` | the warrant and the run the record names, so the log shows which run each check read |
+| `tier` | the tier the check declared |
+| `detail` | the steps it reads and how many names the run holds |
+
+The engine allows a check only if the warrant exists and is active when it runs, the warrant permits the check's tier, and the check is not intrusive. It also asks whether **every name the run holds** is inside the warrant's scope, not only those the check reads. A run is read back from storage as untrusted input, and one that holds a name the warrant does not cover is not one this warrant produced: the first check is refused with the name in the reason, no check reads it, and the others are not run. A warrant that has ended or been revoked runs no new checks. What was stored stays readable, because reading a stored run is not a check; running a check again later needs the warrant to be active again.
+
+A refusal that is about one check (its tier is above the warrant's) leaves that check `refused` and the others go on. Any other refusal would come back for every check, so the rest are `not-run` and the error says why, as it does when the context ends.
+
+**A check that has nothing to read is skipped, not clean.** A check only runs if the run made the asks behind the steps it reads. A step that is off, or never began because an earlier step ended the run, leaves the check `skipped`, with a reason; it is not called, and since nothing was attempted it has no audit record. A step that was stopped part way still gives the check what it has, and the result lists the steps that were cut. Each check also reports how many subjects (a name, or a name and port) it examined and how many it could not reach, so "nothing found" is never confused with "nothing looked at".
+
+**A check reads a copy of what it declared.** It is given the run's identity and the steps it declared, and the other steps are empty. The copy shares no memory with the caller's run or with any other check's copy, so a check that sorts or edits what it reads changes nothing for anyone else.
+
+**What a check returns is held to rules, all or nothing.** A check returns notes. The registry turns each into an observation by adding the check's name and tier from the declaration, so a check cannot say it is another check or that it ran at a lower tier. A note must be about a name the steps the check reads hold and, if it names a port, a port those steps have an entry for under that name, so a check cannot say something about a host or port the run never looked at. Its title is one line of printable ASCII (at most 120 characters), its detail may add up to 600, and it cites at least one fact and at most `posture.max_evidence`, each from a step the check declared, with a label and a value of at most `posture.max_fact_chars`. The same name, port and title twice is refused. A check that returns even one note that breaks a rule, an error, or an unexpected stop, is `failed` and everything it returned is thrown away: output that breaks one rule is not trusted for the rest. The reason names the first problem and never repeats the text it refused. Observations are kept in order of name, port and title, the first `posture.max_observations` of them, and the result says how many were left out.
+
+```json
+{
+  "posture": {
+    "max_observations": 1000,
+    "max_evidence": 8,
+    "max_fact_chars": 512
+  }
+}
+```
+
+`max_observations` is between 1 and 10000, `max_evidence` between 1 and 32 and `max_fact_chars` between 16 and 4096, the most a run keeps of a header.
+
+**The package cannot reach what it must not.** Tests read its source: it imports nothing that reaches a network, a file or another program, uses nothing of the engine but the request, the tier and the reasons of a refusal, starts no goroutine, reads the clock only to date its decisions, keeps no state between calls, and calls a check in one place, after the one call that asks the engine.
+
 ## Passive lookups at a third-party source
 
 A passive check sends nothing to the target. It asks somebody else, such as a certificate transparency search, what they know about a domain. That is the one case where the transport talks to a host the warrant does not name, so it is narrower than anything else the transport does.

@@ -466,9 +466,9 @@ func TestThereIsOnePoolOfWorkersAndNothingElseRunsInTheBackground(t *testing.T) 
 func TestNothingInThePackageBuildsAWarrantOrReadsAResolvedAddressAsAPermit(t *testing.T) {
 	// A report of addresses is stored and never passed on. The uses of the Addrs
 	// field are the copy into the host and the length check before contact, in the
-	// liveness check, and the check of a stored record's shape, which only looks at
-	// what is there. Each is named by the function it is in, so a new one has to
-	// change this list.
+	// liveness check, the check of a stored record's shape, which only looks at
+	// what is there, and the copy of a run, which only duplicates the list. Each
+	// is named by the function it is in, so a new one has to change this list.
 	var uses []string
 	for name, f := range parseSource(t) {
 		for _, d := range f.Decls {
@@ -486,8 +486,9 @@ func TestNothingInThePackageBuildsAWarrantOrReadsAResolvedAddressAsAPermit(t *te
 	}
 	sort.Strings(uses)
 	// liveness.go: res.Addrs (copied into the host), h.Addrs (assigned, length-checked);
-	// record.go: h.Addrs, in the check of a stored host, which counts and parses them.
-	want := "liveness.go:look:h,liveness.go:look:h,liveness.go:look:res,record.go:liveHost:h,record.go:liveHost:h,record.go:liveHost:h"
+	// record.go: h.Addrs, in the check of a stored host, which counts and parses them;
+	// clone.go: h.Addrs, twice, once to read the list and once to put the copy in place.
+	want := "clone.go:clone:h,clone.go:clone:h,liveness.go:look:h,liveness.go:look:h,liveness.go:look:res,record.go:liveHost:h,record.go:liveHost:h,record.go:liveHost:h"
 	if got := strings.Join(uses, ","); got != want {
 		t.Errorf("Addrs is used at %s, want %s: a reported address must not feed a decision or a contact", got, want)
 	}
