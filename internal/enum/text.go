@@ -3,6 +3,7 @@ package enum
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // maxWhy bounds the explanation kept with a state.
@@ -69,4 +70,42 @@ func bannerText(data []byte, limit int) (text string, cut bool) {
 		return strings.TrimRight(text[:limit], " "), true
 	}
 	return text, false
+}
+
+// isPlain says whether s is text that plain or plainN could have produced with
+// the given limit: valid text, one line, only printable characters with single
+// spaces between words and none at the ends, and at most limit characters. A
+// text that was cut ends in an ellipsis, so with cut set one more character is
+// allowed when it is that. It is how a stored record's text is checked, since
+// nothing in a record read back is trusted to have been cleaned.
+func isPlain(s string, limit int, cut bool) bool {
+	if !utf8.ValidString(s) || s != strings.Join(strings.Fields(s), " ") {
+		return false
+	}
+	for _, r := range s {
+		if r != ' ' && !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	n := utf8.RuneCountInString(s)
+	return n <= limit || (cut && n == limit+1 && strings.HasSuffix(s, "…"))
+}
+
+// isBannerText says whether s is text that bannerText could have produced with
+// the given limit: printable ASCII from "!" to "~", with single spaces between
+// runs of it and none at the ends, at most limit bytes.
+func isBannerText(s string, limit int) bool {
+	if len(s) > limit {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		switch {
+		case c > ' ' && c < 0x7f:
+		case c == ' ' && i > 0 && i < len(s)-1 && s[i-1] != ' ':
+		default:
+			return false
+		}
+	}
+	return true
 }

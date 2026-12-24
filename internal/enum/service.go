@@ -60,108 +60,110 @@ const (
 type Service struct {
 	// Addr is the address the transport connected to, which it had just checked.
 	// It can differ from one connection to the next for a name with several.
-	Addr netip.Addr
+	Addr netip.Addr `json:"addr"`
 	// Banner is what the server said before it was asked anything: the bytes it
 	// sent, as printable ASCII on one line (see bannerText), at most
 	// enum.max_banner_chars of them. It is empty for a server that stays silent
 	// until a client speaks, which is what a TLS server does.
-	Banner string
+	Banner string `json:"banner"`
 	// BannerBytes is how many bytes the server sent, up to the read limit.
-	BannerBytes int
+	BannerBytes int `json:"banner_bytes"`
 	// BannerCut reports that the server said more than Banner shows: more than
 	// the read limit, or more text than the limit on the kept text.
-	BannerCut bool
+	BannerCut bool `json:"banner_cut"`
 	// TLS is set when the server stayed silent and then completed a TLS handshake.
 	// A server that spoke first is not asked for one: sending a client hello to a
 	// server that is already talking is not a listen, and a service that starts
 	// TLS after a greeting (STARTTLS) would need a message written for it.
-	TLS *TLSInfo
+	TLS *TLSInfo `json:"tls"`
 }
 
 // TLSInfo is what a handshake showed.
 type TLSInfo struct {
 	// Addr is where the handshake connected.
-	Addr netip.Addr
+	Addr netip.Addr `json:"addr"`
 	// Version and CipherSuite are what was negotiated, in words ("TLS 1.3",
 	// "TLS_AES_128_GCM_SHA256"). They are produced from numbers, not read from
 	// the server.
-	Version     string
-	CipherSuite string
+	Version     string `json:"version"`
+	CipherSuite string `json:"cipher_suite"`
 	// ServerName is the name sent to the server (SNI), which is the name the run
 	// asked about; it is empty when that is an address.
-	ServerName string
+	ServerName string `json:"server_name"`
 	// Trusted reports that the chain verified against the layer's roots for the
 	// name. When it did not, Problem says why, in a cleaned and bounded sentence:
 	// the reason can quote the certificate, so it is untrusted text too.
-	Trusted bool
-	Problem string
+	Trusted bool   `json:"trusted"`
+	Problem string `json:"problem"`
 	// ChainLength is how many certificates the server sent.
-	ChainLength int
+	ChainLength int `json:"chain_length"`
 	// Certificate is the first one the server sent (the leaf), or nil if it sent none.
-	Certificate *CertInfo
+	Certificate *CertInfo `json:"certificate"`
 }
 
 // CertInfo summarises a leaf certificate. Every text in it is cleaned and bounded.
 type CertInfo struct {
 	// Subject and Issuer are the common name of each, or the first organisation
 	// when there is none.
-	Subject, Issuer string
+	Subject string `json:"subject"`
+	Issuer  string `json:"issuer"`
 	// NotBefore and NotAfter are the validity window, in UTC.
-	NotBefore, NotAfter time.Time
+	NotBefore time.Time `json:"not_before"`
+	NotAfter  time.Time `json:"not_after"`
 	// Names are the DNS names the certificate lists, in the order it lists them,
 	// at most enum.max_cert_names of them. NamesTotal is how many it lists, so a
 	// cut shows. A name here is a fact about the certificate: it is not looked up,
 	// contacted or added to a scope.
-	Names      []string
-	NamesTotal int
+	Names      []string `json:"names"`
+	NamesTotal int      `json:"names_total"`
 }
 
 // PortResult is what a service run found out about one port.
 type PortResult struct {
-	Port  int
-	State PortState
+	Port  int       `json:"port"`
+	State PortState `json:"state"`
 	// Why explains every state except a plain open port, in words written here.
 	// For an open port it says what the run could not do after the connection was
 	// accepted, such as a handshake that did not complete.
-	Why string
+	Why string `json:"why"`
 	// Service is set for an open port and only then.
-	Service *Service
+	Service *Service `json:"service"`
 }
 
 // HostServices is what a service run found out about one name.
 type HostServices struct {
 	// Name, Origin and Sources are as they are in the Host the name came from.
-	Name    string
-	Origin  Origin
-	Sources []discovery.Source
+	Name    string             `json:"name"`
+	Origin  Origin             `json:"origin"`
+	Sources []discovery.Source `json:"sources"`
 	// Ports has one entry for each port the run was set to read, in that order.
 	// A port the run did not reach is in it as PortNotChecked.
-	Ports []PortResult
+	Ports []PortResult `json:"ports"`
 	// CheckedAt is when the check of this name ended, in UTC. It is zero for a
 	// name none of whose ports was reached.
-	CheckedAt time.Time
+	CheckedAt time.Time `json:"checked_at"`
 }
 
 // ServiceResult is what a service run found.
 type ServiceResult struct {
 	// Hosts is one entry per live name taken, in the order of the liveness result.
-	Hosts []HostServices
+	Hosts []HostServices `json:"hosts"`
 	// Cut counts the live names left out because a run may look at no more than
 	// enum.max_hosts of them. Nothing was asked about them.
-	Cut int
+	Cut int `json:"cut"`
 	// NotLive counts the hosts of the liveness result that were not live. They are
 	// not asked about: this run reads services on names a liveness check found
 	// answering, and on nothing else.
-	NotLive int
+	NotLive int `json:"not_live"`
 	// Invalid counts the live names that are not a plain host name or address.
-	Invalid int
+	Invalid int `json:"invalid"`
 	// Contacts and Handshakes count the connections the run asked the transport
 	// for, a banner read each and a TLS handshake each. They count what was asked
 	// for, not what was recorded: a request turned away before a decision (a form
 	// of name or a port the transport never accepts, or the rate limit) writes no
 	// audit record, and a refusal after a decision writes a second one.
-	Contacts   int
-	Handshakes int
+	Contacts   int `json:"contacts"`
+	Handshakes int `json:"handshakes"`
 }
 
 // Count says how many ports, over all names, are in the given state.
@@ -441,7 +443,7 @@ func (d *detector) scanPort(ctx context.Context, name string, port int) (PortRes
 		return d.failed(ctx, pr, "the connection", err)
 	}
 	text, cut := bannerText(b.Data, d.cfg.MaxBannerChars)
-	svc := &Service{Addr: b.Addr, Banner: text, BannerBytes: len(b.Data), BannerCut: cut || b.Truncated}
+	svc := &Service{Addr: reportAddr(b.Addr), Banner: text, BannerBytes: len(b.Data), BannerCut: cut || b.Truncated}
 	pr.State, pr.Service = PortOpen, svc
 	if len(b.Data) > 0 {
 		// The server speaks first. It has said what it will say, and a handshake
@@ -508,7 +510,7 @@ func (d *detector) failed(ctx context.Context, pr PortResult, what string, err e
 // have chosen goes through plainN, and every list is cut.
 func (d *detector) tlsInfo(hs *transport.Handshake) *TLSInfo {
 	info := &TLSInfo{
-		Addr:        hs.Addr,
+		Addr:        reportAddr(hs.Addr),
 		Version:     hs.VersionName(),
 		CipherSuite: hs.CipherSuiteName(),
 		ServerName:  plainN(hs.ServerName, maxNameText),
@@ -525,8 +527,8 @@ func (d *detector) tlsInfo(hs *transport.Handshake) *TLSInfo {
 	c := &CertInfo{
 		Subject:    nameText(leaf.Subject.CommonName, leaf.Subject.Organization),
 		Issuer:     nameText(leaf.Issuer.CommonName, leaf.Issuer.Organization),
-		NotBefore:  leaf.NotBefore.UTC(),
-		NotAfter:   leaf.NotAfter.UTC(),
+		NotBefore:  certTime(leaf.NotBefore),
+		NotAfter:   certTime(leaf.NotAfter),
 		NamesTotal: len(leaf.DNSNames),
 	}
 	for _, n := range leaf.DNSNames[:min(len(leaf.DNSNames), d.cfg.MaxCertNames)] {
@@ -535,6 +537,33 @@ func (d *detector) tlsInfo(hs *transport.Handshake) *TLSInfo {
 	info.Certificate = c
 	return info
 }
+
+// The first and last moment a record can hold a time at: the years its text form
+// can write.
+var (
+	earliestTime = time.Date(1, time.January, 1, 0, 0, 0, 0, time.UTC)
+	latestTime   = time.Date(9999, time.December, 31, 23, 59, 59, 999999999, time.UTC)
+)
+
+// certTime is a time a certificate gave, in UTC and within the years a record can
+// write. A certificate may carry a time with an offset that, in UTC, falls in
+// year 10000; the record holds the last moment it can write instead, which is
+// also what a certificate with no end date says.
+func certTime(t time.Time) time.Time {
+	t = t.UTC()
+	switch {
+	case t.Before(earliestTime):
+		return earliestTime
+	case t.After(latestTime):
+		return latestTime
+	}
+	return t
+}
+
+// reportAddr is an address as a record keeps it: in its shortest form, without a
+// zone. A zone is a name of the machine's own network interface, which says
+// nothing about the target.
+func reportAddr(a netip.Addr) netip.Addr { return a.Unmap().WithZone("") }
 
 // maxNameText bounds one name or common name taken from a certificate: the
 // length of a DNS name.
