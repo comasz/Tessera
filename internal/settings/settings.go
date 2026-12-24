@@ -63,6 +63,8 @@ type Settings struct {
 	Enum EnumSettings `json:"enum"`
 	// RunStore bounds the finished enumeration runs that are kept.
 	RunStore RunStoreSettings `json:"run_store"`
+	// Posture bounds what a posture check may report about a run.
+	Posture PostureSettings `json:"posture"`
 	// Checks holds check defaults and thresholds.
 	Checks CheckSettings `json:"checks"`
 }
@@ -274,6 +276,29 @@ type RunStoreSettings struct {
 	MaxRunBytes int `json:"max_run_bytes"`
 }
 
+// PostureSettings bound what a posture check reports. A check reads a finished
+// run and returns observations; these limits keep one that is wrong, or one
+// that meets a very large run, from filling the report and the screens with
+// text. The text of an observation's title and detail is fixed in size by the
+// code, because Tessera writes it; these bound what is copied from a run into
+// the evidence.
+type PostureSettings struct {
+	// MaxObservations caps how many observations one check keeps for one run
+	// (default 1000, between 1 and 10000). The observations are put in order (by
+	// name, then port, then title) and the first ones are kept; the report says how
+	// many were left out, so a cut is never read as a clean result.
+	MaxObservations int `json:"max_observations"`
+	// MaxEvidence caps how many facts one observation may cite (default 8, between 1
+	// and 32). An observation with more is a mistake in the check, and the whole
+	// output of that check is refused.
+	MaxEvidence int `json:"max_evidence"`
+	// MaxFactChars caps the text of one fact's value (default 512, between 16 and
+	// 4096; 4096 is the most a run keeps of a header, so any value read from a run
+	// fits). A longer value is a mistake in the check, and the whole output of that
+	// check is refused.
+	MaxFactChars int `json:"max_fact_chars"`
+}
+
 // CheckSettings are check defaults and thresholds.
 type CheckSettings struct {
 	// DefaultTier is the tier a new run starts at (default "passive").
@@ -333,6 +358,7 @@ func Default() Settings {
 			MaxHeaderChars: 512,
 		},
 		RunStore: RunStoreSettings{MaxRuns: 200, MaxRunBytes: 16 << 20},
+		Posture:  PostureSettings{MaxObservations: 1000, MaxEvidence: 8, MaxFactChars: 512},
 		Checks: CheckSettings{
 			DefaultTier:        authz.TierPassive.String(),
 			Ports:              []int{21, 22, 25, 80, 443, 465, 587, 993, 995, 8080, 8443},
@@ -430,6 +456,9 @@ func (s Settings) Validate() error {
 		return err
 	}
 	if err := s.RunStore.validate(); err != nil {
+		return err
+	}
+	if err := s.Posture.validate(); err != nil {
 		return err
 	}
 	t, err := authz.ParseTier(s.Checks.DefaultTier)
@@ -643,6 +672,30 @@ func (r RunStoreSettings) validate() error {
 	}
 	if r.MaxRunBytes < minStoredRunBytes || r.MaxRunBytes > maxStoredRunBytes {
 		return fmt.Errorf("run_store.max_run_bytes must be between %d and %d", minStoredRunBytes, maxStoredRunBytes)
+	}
+	return nil
+}
+
+// Bounds for the posture settings. The fact text ceiling is the header text
+// ceiling: a fact may quote a value a run kept, and no run keeps more.
+const (
+	minObservations = 1
+	maxObservations = 10000
+	minEvidence     = 1
+	maxEvidence     = 32
+	minFactChars    = 16
+	maxFactChars    = maxHeaderText
+)
+
+func (p PostureSettings) validate() error {
+	if p.MaxObservations < minObservations || p.MaxObservations > maxObservations {
+		return fmt.Errorf("posture.max_observations must be between %d and %d", minObservations, maxObservations)
+	}
+	if p.MaxEvidence < minEvidence || p.MaxEvidence > maxEvidence {
+		return fmt.Errorf("posture.max_evidence must be between %d and %d", minEvidence, maxEvidence)
+	}
+	if p.MaxFactChars < minFactChars || p.MaxFactChars > maxFactChars {
+		return fmt.Errorf("posture.max_fact_chars must be between %d and %d", minFactChars, maxFactChars)
 	}
 	return nil
 }
