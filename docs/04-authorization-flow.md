@@ -340,6 +340,24 @@ The first check in the registry is `security-headers`. It declares active-safe a
 
 How the check counts: an endpoint that answered with a page is examined; any other endpoint (no answer, refused, failed, not checked) is unreached. A name whose endpoints all failed to answer gets no observation, and it is the unreached count that tells an operator the name was not looked at. The check judges what a browser would act on: the first of a repeated header, the last known value of `Referrer-Policy`, a `max-age` that is digits only (a number too big for 63 bits counts as the largest), no directive twice in a `Strict-Transport-Security`. It never sends anything, never reads a body and never widens what a warrant covers.
 
+### The certificate check
+
+The second check is `certificates`. It declares active-safe and reads only the `services` step, so it is skipped when a run made no service asks and it leaves one audit record when it runs. It reads the handshake summaries the service run kept and nothing else.
+
+```json
+{
+  "checks": {
+    "cert_expiry_warn_days": 30
+  }
+}
+```
+
+`cert_expiry_warn_days` is between 1 and 3650 (ten years, so the count of days is always a duration that can be added to a date); a value outside that is refused when the settings load, with an error that names the setting. The check is built from it and from `posture.max_evidence` and `posture.max_fact_chars`, and keeps inside those limits itself.
+
+How the check counts: an open port with a completed handshake is examined; an open port without one is unreached; a port that was not open is not counted. A certificate is judged at the time the run records for the name (`checked_at`), or at the end of the services step when the name has none. A check has no clock and the registry's clock never reaches it, so the answer depends on the record alone. When the record holds neither time the dates are not guessed: one observation says they could not be judged and quotes them. The edges are fixed: a certificate whose end is exactly the time of the check has expired, one whose end is exactly the warning window away is reported as expiring, and one whose start is exactly the time of the check is valid.
+
+The name is matched the way a browser reads it: the same name in any case, or a wildcard that stands for one whole label at the front with at least two labels after it. A name with a star in it is never matched as a host. The names a certificate lists are facts about it; they are never looked up, contacted or added to a scope.
+
 **The package cannot reach what it must not.** Tests read its source: it imports nothing that reaches a network, a file or another program, uses nothing of the engine but the request, the tier and the reasons of a refusal, starts no goroutine, reads the clock only to date its decisions, keeps no state between calls, and calls a check in one place, after the one call that asks the engine.
 
 ## Passive lookups at a third-party source
