@@ -63,6 +63,7 @@ func TestParseRefusals(t *testing.T) {
 		"prefix too wide":      `{"scope":{"min_ipv4_prefix":0}}`,
 		"v6 prefix too long":   `{"scope":{"min_ipv6_prefix":129}}`,
 		"zero expiry warn":     `{"checks":{"cert_expiry_warn_days":0}}`,
+		"huge expiry warn":     `{"checks":{"cert_expiry_warn_days":3651}}`,
 		"not json":             `rate_limit: 1`,
 
 		"empty user agent":      `{"http":{"user_agent":""}}`,

@@ -308,7 +308,9 @@ type CheckSettings struct {
 	// with ExposedPorts they are the only ports a raw TCP or TLS probe will
 	// connect to, so a probe cannot sweep ports the operator never listed.
 	Ports []int `json:"ports"`
-	// CertExpiryWarnDays flags certificates expiring within this many days (default 30).
+	// CertExpiryWarnDays flags certificates expiring within this many days
+	// (default 30; between 1 and 3650, which is ten years, so that the count of
+	// days is always a duration that can be added to a date).
 	CertExpiryWarnDays int `json:"cert_expiry_warn_days"`
 	// HSTSMinAgeSeconds is the shortest Strict-Transport-Security max-age the
 	// security header check accepts, in seconds (default 15552000, which is 180
@@ -475,8 +477,8 @@ func (s Settings) Validate() error {
 	if t >= authz.TierIntrusive {
 		return errors.New("checks.default_tier cannot be intrusive: intrusive checks need a warrant that permits them and a per-run approval")
 	}
-	if s.Checks.CertExpiryWarnDays < 1 {
-		return errors.New("checks.cert_expiry_warn_days must be at least 1")
+	if s.Checks.CertExpiryWarnDays < minCertWarnDays || s.Checks.CertExpiryWarnDays > MaxCertWarnDays {
+		return fmt.Errorf("checks.cert_expiry_warn_days must be between %d and %d", minCertWarnDays, MaxCertWarnDays)
 	}
 	if s.Checks.HSTSMinAgeSeconds < minHSTSMaxAge || s.Checks.HSTSMinAgeSeconds > maxHSTSMaxAge {
 		return fmt.Errorf("checks.hsts_min_age_seconds must be between %d and %d", minHSTSMaxAge, maxHSTSMaxAge)
@@ -486,6 +488,14 @@ func (s Settings) Validate() error {
 	}
 	return checkPorts("checks.exposed_ports", s.Checks.ExposedPorts)
 }
+
+// Bounds for checks.cert_expiry_warn_days: at least one day, and no more than ten
+// years. MaxCertWarnDays is exported so that a check built from the setting can
+// hold itself to the same ceiling.
+const (
+	minCertWarnDays = 1
+	MaxCertWarnDays = 3650
+)
 
 // Bounds for checks.hsts_min_age_seconds: at least one second, and no more than
 // two years, the longest a browser is asked to remember a site.
