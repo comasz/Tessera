@@ -45,6 +45,9 @@ func parseSource(t *testing.T) map[string]*ast.File {
 func TestThePackageImportsNothingThatReachesANetworkAFileOrAnotherProgram(t *testing.T) {
 	allowed := map[string]bool{
 		"cmp": true, "context": true, "errors": true, "fmt": true, "slices": true, "strconv": true, "strings": true, "time": true,
+		// net/netip is a value type for an address: it reads no socket and sends nothing.
+		// The certificate check uses it to tell an address from a name.
+		"net/netip": true,
 		"github.com/comasz/tessera/internal/authz":    true,
 		"github.com/comasz/tessera/internal/enum":     true,
 		"github.com/comasz/tessera/internal/settings": true,
@@ -102,24 +105,40 @@ func TestOfTheEngineOnlyTheCheckRequestTheTierAndTheReasonsAreUsed(t *testing.T)
 func TestOfTheRunOnlyItsTypesAndStatesAreUsedAndNothingThatAsksOrStores(t *testing.T) {
 	// The types a check reads and the states of a step. No Enumerate, no Decode or
 	// Encode, no prober: a check reads a record and nothing more.
-	want := "EndpointResult,HeaderFact,Result,Run,ServiceResult,Step,StepDone,StepInfo,StepLiveness,StepName,StepOff,StepServices,StepStopped,StepWeb,WebAnswered,WebPage,WebResult"
+	want := "CertInfo,EndpointResult,HeaderFact,PortOpen,Result,Run,ServiceResult,Step,StepDone,StepInfo,StepLiveness,StepName,StepOff,StepServices,StepStopped,StepWeb,TLSInfo,WebAnswered,WebPage,WebResult"
 	if got := used(t, "enum"); got != want {
 		t.Errorf("uses enum.{%s}, want enum.{%s}", got, want)
 	}
 }
 
 func TestOfTheSettingsOnlyThePostureLimitsTheCheckThresholdsAndTheCeilingsAreRead(t *testing.T) {
-	if got := used(t, "settings"); got != "CheckSettings,EnumCeilings,PostureSettings" {
+	if got := used(t, "settings"); got != "CheckSettings,EnumCeilings,MaxCertWarnDays,PostureSettings" {
 		t.Errorf("uses settings.{%s}", got)
 	}
 }
 
-func TestOfTimeOnlyTheClockAndTheTypeAreUsed(t *testing.T) {
+func TestOfTimeOnlyTheClockTheTypesAndTheUnitsAreUsed(t *testing.T) {
 	// No sleeping, no timers, no deadlines: a check is plain computing on a copy of
 	// a record, and the registry reads the clock to say when it began and to give
-	// the engine the time of its decision.
-	if got := used(t, "time"); got != "Now,Time" {
-		t.Errorf("uses time.{%s}, want time.{Now,Time}", got)
+	// the engine the time of its decision. The types, the hour and the layout of a
+	// date are for the certificate check, which measures from times the record holds.
+	if got := used(t, "time"); got != "Duration,Hour,Now,RFC3339,Time" {
+		t.Errorf("uses time.{%s}, want time.{Duration,Hour,Now,RFC3339,Time}", got)
+	}
+}
+
+func TestTheClockIsReadInOnePlaceAndNoCheckHasAccessToIt(t *testing.T) {
+	// A check judges a date against a time in the record. time.Now is read by the
+	// registry alone, so a check's answer never depends on the day it runs.
+	for name, f := range parseSource(t) {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "Now" {
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == "time" && name != "registry.go" {
+					t.Errorf("%s reads the clock", name)
+				}
+			}
+			return true
+		})
 	}
 }
 
