@@ -44,7 +44,7 @@ func parseSource(t *testing.T) map[string]*ast.File {
 
 func TestThePackageImportsNothingThatReachesANetworkAFileOrAnotherProgram(t *testing.T) {
 	allowed := map[string]bool{
-		"cmp": true, "context": true, "errors": true, "fmt": true, "slices": true, "strings": true, "time": true,
+		"cmp": true, "context": true, "errors": true, "fmt": true, "slices": true, "strconv": true, "strings": true, "time": true,
 		"github.com/comasz/tessera/internal/authz":    true,
 		"github.com/comasz/tessera/internal/enum":     true,
 		"github.com/comasz/tessera/internal/settings": true,
@@ -102,14 +102,14 @@ func TestOfTheEngineOnlyTheCheckRequestTheTierAndTheReasonsAreUsed(t *testing.T)
 func TestOfTheRunOnlyItsTypesAndStatesAreUsedAndNothingThatAsksOrStores(t *testing.T) {
 	// The types a check reads and the states of a step. No Enumerate, no Decode or
 	// Encode, no prober: a check reads a record and nothing more.
-	want := "Result,Run,ServiceResult,Step,StepDone,StepInfo,StepLiveness,StepName,StepOff,StepServices,StepStopped,StepWeb,WebResult"
+	want := "EndpointResult,HeaderFact,Result,Run,ServiceResult,Step,StepDone,StepInfo,StepLiveness,StepName,StepOff,StepServices,StepStopped,StepWeb,WebAnswered,WebPage,WebResult"
 	if got := used(t, "enum"); got != want {
 		t.Errorf("uses enum.{%s}, want enum.{%s}", got, want)
 	}
 }
 
-func TestOfTheSettingsOnlyThePostureLimitsAndTheCeilingsAreRead(t *testing.T) {
-	if got := used(t, "settings"); got != "EnumCeilings,PostureSettings" {
+func TestOfTheSettingsOnlyThePostureLimitsTheCheckThresholdsAndTheCeilingsAreRead(t *testing.T) {
+	if got := used(t, "settings"); got != "CheckSettings,EnumCeilings,PostureSettings" {
 		t.Errorf("uses settings.{%s}", got)
 	}
 }
