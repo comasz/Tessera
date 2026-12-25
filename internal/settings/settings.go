@@ -310,6 +310,12 @@ type CheckSettings struct {
 	Ports []int `json:"ports"`
 	// CertExpiryWarnDays flags certificates expiring within this many days (default 30).
 	CertExpiryWarnDays int `json:"cert_expiry_warn_days"`
+	// HSTSMinAgeSeconds is the shortest Strict-Transport-Security max-age the
+	// security header check accepts, in seconds (default 15552000, which is 180
+	// days; between 1 and 63072000, which is two years). A header with a shorter
+	// max-age is reported as weak, because a browser forgets the rule too soon to
+	// protect a visitor who comes back after a few months.
+	HSTSMinAgeSeconds int `json:"hsts_min_age_seconds"`
 	// ExposedPorts are ports that should not be reachable from outside. They
 	// are probed to see whether they are, so they are allowed to probes too.
 	ExposedPorts []int `json:"exposed_ports"`
@@ -363,6 +369,7 @@ func Default() Settings {
 			DefaultTier:        authz.TierPassive.String(),
 			Ports:              []int{21, 22, 25, 80, 443, 465, 587, 993, 995, 8080, 8443},
 			CertExpiryWarnDays: 30,
+			HSTSMinAgeSeconds:  15552000,
 			ExposedPorts:       []int{21, 23, 445, 3306, 3389, 5432, 6379, 9200, 27017},
 		},
 	}
@@ -471,11 +478,21 @@ func (s Settings) Validate() error {
 	if s.Checks.CertExpiryWarnDays < 1 {
 		return errors.New("checks.cert_expiry_warn_days must be at least 1")
 	}
+	if s.Checks.HSTSMinAgeSeconds < minHSTSMaxAge || s.Checks.HSTSMinAgeSeconds > maxHSTSMaxAge {
+		return fmt.Errorf("checks.hsts_min_age_seconds must be between %d and %d", minHSTSMaxAge, maxHSTSMaxAge)
+	}
 	if err := checkPorts("checks.ports", s.Checks.Ports); err != nil {
 		return err
 	}
 	return checkPorts("checks.exposed_ports", s.Checks.ExposedPorts)
 }
+
+// Bounds for checks.hsts_min_age_seconds: at least one second, and no more than
+// two years, the longest a browser is asked to remember a site.
+const (
+	minHSTSMaxAge = 1
+	maxHSTSMaxAge = 63072000
+)
 
 // Bounds for how many addresses one name lookup reports.
 const (
