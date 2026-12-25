@@ -169,6 +169,8 @@ func TestEachHeaderIsReportedWhenMissingOrWeak(t *testing.T) {
 		"referrer last wins":    {with(good, hdrReferrer, "unsafe-url, same-origin"), ""},
 		"referrer weak last":    {with(good, hdrReferrer, "same-origin, unsafe-url"), hdrReferrer + " is weak"},
 		"referrer unknown":      {with(good, hdrReferrer, "sometimes"), hdrReferrer + " is not valid"},
+		"referrer none":         {with(good, hdrReferrer, "no-referrer"), ""},
+		"referrer other":        {with(good, hdrReferrer, "origin-when-cross-origin"), ""},
 		"referrer old default":  {with(good, hdrReferrer, "no-referrer-when-downgrade"), hdrReferrer + " is weak"},
 		"permissions missing":   {without(good, hdrPerms), hdrPerms + " is missing"},
 	} {
@@ -239,6 +241,7 @@ func TestRedirectsAreJudgedByWhereTheyLead(t *testing.T) {
 		"plain to an unreadable one":  {redirect(80, false, 308, unreadable, nil), "Plain HTTP is not redirected to HTTPS"},
 		"tls to https":                {redirect(443, true, 301, https, hsts), ""},
 		"tls to plain":                {redirect(443, true, 301, http, hsts), "HTTPS redirects to plain HTTP"},
+		"tls to another scheme":       {redirect(443, true, 301, other, hsts), ""},
 		"tls to unreadable":           {redirect(443, true, 301, unreadable, hsts), ""},
 		"plain page without redirect": {page(80, false, 200, goodHeaders()), "Plain HTTP is not redirected to HTTPS"},
 	} {
@@ -271,6 +274,7 @@ func TestVersionDisclosureIsAnObservationForTheHeadersThatCarryOne(t *testing.T)
 		"aspnetmvc":             {with(goodHeaders(), "X-AspNetMvc-Version", "5"), "X-AspNetMvc-Version shows a software version"},
 		"generator":             {with(goodHeaders(), "X-Generator", "Example CMS 3.2"), "X-Generator shows a software version"},
 		"empty":                 {with(goodHeaders(), "Server", ""), ""},
+		"empty aspnet":          {with(goodHeaders(), "X-AspNet-Version", ""), ""},
 	} {
 		if got := titles(examine(t, oneHost(page(443, true, 200, c.hs)))); got != c.want {
 			t.Errorf("%s: got %q, want %q", name, got, c.want)
@@ -469,8 +473,12 @@ func TestHSTSMaxAgeIsReadTheWayABrowserReadsIt(t *testing.T) {
 		"max-age=5.5":                            {0, false},
 		"max-age=5; max-age=6":                   {0, false},
 		"max-age=5; includeSubDomains; includeSubDomains": {0, false},
-		`max-age="5`:  {0, false},
-		"max-age=5 6": {0, false},
+		`max-age="5`:     {0, false},
+		"x=5":            {0, false},
+		"x=5; max-age=7": {7, true},
+		`max-age="`:      {0, false},
+		`max-age=""`:     {0, false},
+		"max-age=5 6":    {0, false},
 	} {
 		age, valid := hstsMaxAge(in)
 		if age != want.age || valid != want.valid {
@@ -490,6 +498,8 @@ func TestPolicyWeaknessesAreReadFromTheDirectiveThatGovernsScripts(t *testing.T)
 		"script-src 'UNSAFE-EVAL' 'self'":                        "'unsafe-eval' lets text be run as script",
 		"script-src 'unsafe-inline' 'strict-dynamic'":            "",
 		"script-src 'unsafe-inline' 'sha256-abc='":               "",
+		"script-src 'unsafe-inline' 'sha384-abc='":               "",
+		"script-src 'unsafe-inline' 'sha512-abc='":               "",
 		"script-src 'unsafe-inline' 'nonce-abc'":                 "",
 		"script-src 'unsafe-inline' 'unsafe-eval' * http: data:": "'unsafe-inline' lets any inline script run; 'unsafe-eval' lets text be run as script; * lets scripts come from any host; http: lets scripts come over plain HTTP; data: lets a script be written into the address",
 		"script-src *":                    "* lets scripts come from any host",
@@ -607,5 +617,46 @@ func TestSettingsChangeWhatCountsAsShort(t *testing.T) {
 	out, _ := c.Examine(run)
 	if got := titles(out); got != hdrHSTS+" max-age is short" || !strings.Contains(out.Notes[0].Detail, "100001") {
 		t.Errorf("above the minimum: %q %q", got, out.Notes[0].Detail)
+	}
+}
+
+func TestTheSameNoteIsNeverReturnedTwiceForOnePort(t *testing.T) {
+	// A record never lists a port twice, but the registry refuses a repeated name,
+	// port and title as a whole, so the check must not be the one to cause it.
+	out := examine(t, oneHost(page(443, true, 200, nil), page(443, true, 200, nil)))
+	seen := map[string]bool{}
+	for _, n := range out.Notes {
+		if seen[n.Title] {
+			t.Errorf("%q twice", n.Title)
+		}
+		seen[n.Title] = true
+	}
+	if len(out.Notes) == 0 || out.Examined != 2 {
+		t.Errorf("%+v", out)
+	}
+}
+
+func TestACutValueOfTheFramingHeaderIsNotCalledWrongAndTheWordsSayHowToJudgeIt(t *testing.T) {
+	hs := append(without(with(goodHeaders(), hdrCSP, "default-src 'self'"), hdrFrame), enum.HeaderFact{Name: hdrFrame, Value: "DEN", Count: 1, Cut: true})
+	if got := titles(examine(t, oneHost(page(443, true, 200, hs)))); got != "" {
+		t.Errorf("got %q", got)
+	}
+	cut := enum.HeaderFact{Name: hdrCSP, Value: "default-src", Count: 1, Cut: true}
+	out := examine(t, oneHost(page(443, true, 200, append(without(goodHeaders(), hdrCSP), cut))))
+	if len(out.Notes) != 1 || !strings.HasPrefix(out.Notes[0].Detail, "The header is longer than the run keeps") || !strings.Contains(out.Notes[0].Detail, "enum.max_header_chars") {
+		t.Errorf("%+v", out.Notes)
+	}
+}
+
+func TestEverySecurityHeaderSentTwiceIsReported(t *testing.T) {
+	for _, name := range []string{hdrHSTS, hdrCSP, hdrNoSniff, hdrFrame, hdrReferrer, hdrPerms} {
+		hs := append(without(goodHeaders(), name), enum.HeaderFact{Name: name, Value: "a, b", Count: 2})
+		if got := titles(examine(t, oneHost(page(443, true, 200, hs)))); !strings.Contains(got, name+" is sent more than once") {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+	// Sent once, none is.
+	if got := titles(examine(t, oneHost(page(443, true, 200, goodHeaders())))); got != "" {
+		t.Errorf("%q", got)
 	}
 }

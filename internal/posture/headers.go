@@ -370,7 +370,7 @@ func hstsMaxAge(v string) (age int64, valid bool) {
 		if d == "" {
 			continue
 		}
-		name, val, hasVal := strings.Cut(d, "=")
+		name, val, _ := strings.Cut(d, "=")
 		name = strings.ToLower(strings.TrimSpace(name))
 		if seen[name] {
 			return 0, false
@@ -383,7 +383,7 @@ func hstsMaxAge(v string) (age int64, valid bool) {
 		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
 			val = val[1 : len(val)-1]
 		}
-		if !hasVal || val == "" {
+		if val == "" {
 			return 0, false
 		}
 		for i := range len(val) {
