@@ -324,6 +324,22 @@ A refusal that is about one check (its tier is above the warrant's) leaves that 
 
 `max_observations` is between 1 and 10000, `max_evidence` between 1 and 32 and `max_fact_chars` between 16 and 4096, the most a run keeps of a header.
 
+### The security header check
+
+The first check in the registry is `security-headers`. It declares active-safe and reads only the `web` step, so it is skipped when a run made no web asks and it leaves one audit record when it runs. It reads the headers the web run kept (see the list in the scanner spec) and nothing else; it cannot ask for another header or another page.
+
+```json
+{
+  "checks": {
+    "hsts_min_age_seconds": 15552000
+  }
+}
+```
+
+`hsts_min_age_seconds` is between 1 and 63072000 (two years). A `Strict-Transport-Security` header with a shorter `max-age` is reported as short, and the observation names the minimum so the operator can see which setting decided it. The check is built from this setting and from `posture.max_evidence` and `posture.max_fact_chars`; it keeps inside those two limits itself, because a note the registry refused would take every other note of the check with it. The facts of a note quote header values the run already cleaned, cut to `max_fact_chars` with `...` marking the cut, and end with the status of the answer and whether it was asked over TLS or plain HTTP, so when `max_evidence` is 1 the most telling fact is the one that stays.
+
+How the check counts: an endpoint that answered with a page is examined; any other endpoint (no answer, refused, failed, not checked) is unreached. A name whose endpoints all failed to answer gets no observation, and it is the unreached count that tells an operator the name was not looked at. The check judges what a browser would act on: the first of a repeated header, the last known value of `Referrer-Policy`, a `max-age` that is digits only (a number too big for 63 bits counts as the largest), no directive twice in a `Strict-Transport-Security`. It never sends anything, never reads a body and never widens what a warrant covers.
+
 **The package cannot reach what it must not.** Tests read its source: it imports nothing that reaches a network, a file or another program, uses nothing of the engine but the request, the tier and the reasons of a refusal, starts no goroutine, reads the clock only to date its decisions, keeps no state between calls, and calls a check in one place, after the one call that asks the engine.
 
 ## Passive lookups at a third-party source
