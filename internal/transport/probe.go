@@ -24,12 +24,14 @@ const (
 
 // The audit actions the prober's doors write, for code that reads the log back
 // to see what a run did. Each door writes one record under its action for every
-// call that reaches a decision. A page is a GET, so it writes ActionGet.
+// call that reaches a decision. A page is a GET, so it writes ActionGet. An
+// offer is a handshake of its own kind, so it writes ActionOffer.
 const (
 	ActionResolve   = actionResolve
 	ActionBanner    = actionBanner
 	ActionHandshake = actionHandshake
 	ActionGet       = actionGet
+	ActionOffer     = actionOffer
 )
 
 // maxHostLen is the longest host name a probe accepts.

@@ -113,6 +113,39 @@ Two rules are specific to raw connections.
 
 A handshake reads the certificate whatever it is, including one that has expired, is self-signed or belongs to another name. It does not stop there: the chain is checked against the trusted roots afterwards and the reason it is not trusted is reported with the certificate. A host name must be written as a plain name or in the usual form of an address; forms such as `127.1` that different systems read differently are refused.
 
+## TLS offers
+
+Which old protocol versions and weak cipher suites a server still accepts cannot be read from the one handshake a service read makes, because that handshake offers what a normal client offers and the server picks the best of it. Finding out means asking a different question of the server: *if this is all I offer, do you complete a handshake?* That is a door of its own, `Prober.Offer`, and it is the only way a scanner gets a handshake that offers anything but the normal list.
+
+**What the caller chooses.** A host, a port and the *name* of an offer, and nothing else. An offer is a fixed question the transport owns. What it holds (the protocol versions, the cipher suites) is written in the transport from the constants of Go's `crypto/tls` package, and there is no way to give a version range, a list of suites or a byte of the hello. The names are these, in the order they are asked.
+
+| Offer | What the client offers |
+| --- | --- |
+| `tls-1.0`, `tls-1.1`, `tls-1.2` | That one protocol version alone, with every cipher suite the client has for it, the weak ones included. |
+| `tls-1.3` | TLS 1.3 alone. A TLS 1.3 client has no say in its suites. |
+| `suites-rc4` | TLS 1.0 to 1.2, and only the suites that encrypt with RC4. |
+| `suites-3des` | TLS 1.0 to 1.2, and only the suites that encrypt with Triple DES. |
+| `suites-rsa-kex` | TLS 1.0 to 1.2, and only the suites whose key exchange is a secret encrypted to the server's RSA key, which keep no forward secrecy. |
+
+A protocol version is offered with every suite, not with the default list, on purpose: the default leaves the weak suites out, so a server that speaks TLS 1.0 only through RC4 would answer "no" to the very version it accepts. The negotiated version and suite come back with an accepted offer, so a server that accepts TLS 1.0 can also be seen to have chosen RC4. A test holds each weak offer to Go's own list of suites with known problems, so a suite added to that list shows up as a failing test and not as a gap.
+
+**The settings choose which names may be asked.** `tcp.tls_offers` lists them (default: all seven, in the order above; an empty list turns offers off; a name may be listed once; a name Tessera does not know is refused when the settings are loaded). A name that is not on the list is refused at the door before anything is attempted, so it is not recorded and nothing is sent. Each offer is one handshake, so the list is also the most handshakes a scanner can spend on one port. The layer keeps its own copy of the list, so changing the settings value afterwards does not switch an offer on.
+
+**The same rules as every probe.** The host has to be a plain name or an address in its usual form, and the port one of `checks.ports` or `checks.exposed_ports`; anything else fails before a decision. The offer takes a slot under the rate limits, then the engine decides it and writes the record, then the name is looked up and the answer checked, and only then is the connection made. The tier is the check's own and must be at least active-safe. The server name sent is the host when it is a name, and none when it is an address. The check of the address is the one every door uses, so a name that points somewhere the warrant does not permit is refused with a `dns-recheck` record and nothing is dialled.
+
+**One record per offer.** The record's action is `tls-offer` (not `tls-handshake`, so that the log tells an offer from the handshake that reads a certificate), and its detail names the offer, the port and, in fixed words, what was offered. It holds nothing from the target. An offer that the server declines is recorded exactly as one it accepts, since the connection was made either way.
+
+**Nothing is sent after the handshake.** A completed handshake is closed and nothing is written over it. Each offer is a fresh connection with a fresh configuration: no session is kept, so a server cannot answer an offer by resuming an earlier one. A test reads the source to keep it that way: the suites are assigned in one place and only from the offer, no session cache, key log, client certificate or other state is set on a probe's TLS configuration, and the options of the general handshake still carry only a server name and a version range.
+
+**What comes back.** An answer says the server *accepted* (with the version and suite it negotiated, as the `tls` package names them), or *declined*, and how:
+
+- by an alert that says it cannot agree: handshake failure, protocol version or insufficient security;
+- by closing or resetting the connection after the hello without an alert. This is weaker evidence, because an overloaded server or a middlebox does the same, and it is reported as its own kind of decline.
+
+Any other alert (an internal error, an unknown name, a message out of order) says nothing about the offer and is an error, as are a timeout, a server that is not TLS, a connection that could not be made, and a context that ended. An error is never to be read as a decline. A decline is also not proof that the server never accepts the offer: it is only known not to have accepted it from this client at this time, and a check that reports on it must say so. The limits are those of the client: a server that accepts an old version only through a suite Go does not implement (export suites, anonymous suites, DH key exchange) is reported as declining.
+
+TLS 1.3 offers carry the key shares of an ordinary TLS 1.3 client. Whether a server supports post-quantum key exchange is a different question with its own door, which is not part of this one.
+
 ## Name lookups
 
 Enumeration starts by asking which names in scope exist and where they point. That is a door of its own, `Prober.Resolve`, because a lookup is an operation the audit log has to show: the name goes to a resolver, and from there to whatever name servers answer for it. It opens no connection and sends nothing to any address it finds.

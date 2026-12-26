@@ -155,6 +155,15 @@ type TCPSettings struct {
 	// or to finish (default 3s). A server that stays silent gets an empty
 	// banner, not an error. The whole-request timeout still applies on top.
 	BannerTimeout Duration `json:"banner_timeout"`
+	// TLSOffers lists the offers a TLS probe may make: the fixed questions "does
+	// this server complete a handshake if the only thing offered is TLS 1.0?" and
+	// so on (default: all of them, in the order of KnownTLSOffers). A name is a
+	// kind of offer the transport owns; what an offer holds is fixed in code and
+	// cannot be written here, and a name that is not on this list cannot be asked
+	// about whatever a scanner wants. Each offer is one handshake, so this list is
+	// also the most handshakes a scanner can spend on one port. An empty list
+	// turns offers off. A name may be listed once.
+	TLSOffers []string `json:"tls_offers"`
 }
 
 // DiscoverySettings bound what a passive collector accepts from a public
@@ -196,6 +205,33 @@ const SourcePublicRecords = "public-records"
 // does not know cannot be configured.
 func KnownSources() []string {
 	return []string{SourceCertificateTransparency, SourcePassiveDNS, SourcePublicRecords}
+}
+
+// The offers a TLS probe may make. Each is one handshake in which a client
+// offers a fixed set of protocol versions and cipher suites and the server
+// either completes it or does not. What each offer holds is written in the
+// transport, which owns it; the settings only say which may be asked.
+const (
+	// TLSOffer10, TLSOffer11, TLSOffer12 and TLSOffer13 offer one protocol
+	// version alone, with every cipher suite the client can offer for it.
+	TLSOffer10 = "tls-1.0"
+	TLSOffer11 = "tls-1.1"
+	TLSOffer12 = "tls-1.2"
+	TLSOffer13 = "tls-1.3"
+	// TLSOfferRC4 offers only the suites that encrypt with RC4.
+	TLSOfferRC4 = "suites-rc4"
+	// TLSOffer3DES offers only the suites that encrypt with Triple DES.
+	TLSOffer3DES = "suites-3des"
+	// TLSOfferRSAKex offers only the suites whose key exchange is a secret
+	// encrypted to the server's RSA key, which keep no forward secrecy.
+	TLSOfferRSAKex = "suites-rsa-kex"
+)
+
+// KnownTLSOffers lists the offer names tcp.tls_offers accepts, in the order
+// they are asked: the protocol versions from the oldest, then the weak suite
+// families. The list is a copy.
+func KnownTLSOffers() []string {
+	return []string{TLSOffer10, TLSOffer11, TLSOffer12, TLSOffer13, TLSOfferRC4, TLSOffer3DES, TLSOfferRSAKex}
 }
 
 // EnumSettings bound an enumeration run. A run asks about names a warrant covers,
@@ -349,6 +385,7 @@ func Default() Settings {
 		TCP: TCPSettings{
 			MaxBannerBytes: 4096,
 			BannerTimeout:  Duration(3 * time.Second),
+			TLSOffers:      KnownTLSOffers(),
 		},
 		Discovery: DiscoverySettings{
 			MaxRecords:    20000,
@@ -555,6 +592,16 @@ func (t TCPSettings) validate() error {
 	}
 	if t.BannerTimeout <= 0 || t.BannerTimeout.D() > maxBannerTimeout {
 		return fmt.Errorf("tcp.banner_timeout must be greater than 0 and at most %s", maxBannerTimeout)
+	}
+	seen := make(map[string]bool, len(t.TLSOffers))
+	for _, name := range t.TLSOffers {
+		switch {
+		case !slices.Contains(KnownTLSOffers(), name):
+			return fmt.Errorf("tcp.tls_offers: %q is not an offer Tessera knows; the names are %s", name, strings.Join(KnownTLSOffers(), ", "))
+		case seen[name]:
+			return fmt.Errorf("tcp.tls_offers: %q is listed twice", name)
+		}
+		seen[name] = true
 	}
 	return nil
 }

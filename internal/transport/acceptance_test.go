@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/comasz/tessera/internal/authz"
+	"github.com/comasz/tessera/internal/settings"
 )
 
 // door is one way onto the network. reach makes a single attempt at host and
@@ -61,6 +62,14 @@ var doors = []door{
 			return err
 		}
 		_, err = p.Handshake(ctx, host, port, HandshakeOptions{})
+		return err
+	}},
+	{name: "offer", reach: func(e *env, ctx context.Context, c Check, host string, port int) error {
+		p, err := e.layer.Prober(c)
+		if err != nil {
+			return err
+		}
+		_, err = p.Offer(ctx, host, port, settings.TLSOffer12)
 		return err
 	}},
 	// A name lookup has no port. It is held to the same refusals as the rest.
@@ -313,6 +322,8 @@ func TestEveryDoorWorksWhenTheWarrantCoversIt(t *testing.T) {
 		},
 	}
 	servers["http head"] = servers["http get"]
+	// An offer for TLS 1.2 is accepted by the same server a default handshake is.
+	servers["offer"] = servers["handshake"]
 	// Nothing is connected to by a lookup, so the listener beside it must stay
 	// unreached.
 	servers["resolve"] = func(e *env) (int, func() int64) {

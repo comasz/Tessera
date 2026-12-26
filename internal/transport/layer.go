@@ -58,6 +58,9 @@ type Layer struct {
 	// ports are the only ports a raw probe may connect to: the settings'
 	// common ports and exposed-service ports, and nothing else.
 	ports map[int]struct{}
+	// offers are the TLS offers a prober may make, by name, copied from the
+	// settings so that nobody holding the settings can widen them afterwards.
+	offers map[string]struct{}
 	// maxResolved caps how many addresses the report of a name lookup holds.
 	maxResolved int
 	resolver    Resolver
@@ -112,6 +115,7 @@ func New(cfg Config) (*Layer, error) {
 		http:        cfg.Settings.HTTP,
 		tcp:         cfg.Settings.TCP,
 		ports:       probePorts(cfg.Settings.Checks),
+		offers:      offerNames(cfg.Settings.TCP),
 		maxResolved: cfg.Settings.Network.MaxResolvedAddresses,
 		resolver:    cfg.Resolver,
 		roots:       cfg.RootCAs,
