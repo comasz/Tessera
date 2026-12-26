@@ -4,11 +4,15 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -786,4 +790,151 @@ func TestTheWordsOfEveryOfferInTheAuditRecordAreFixed(t *testing.T) {
 	if len(want) != 0 {
 		t.Errorf("no offer for %v", want)
 	}
+}
+
+// fakeAlert has the shape of the tls package's alert (a one-byte number) so the
+// reading of an error can be tried with errors the tls package would not make.
+type fakeAlert uint8
+
+func (a fakeAlert) Error() string { return "an alert" }
+
+func TestAnAlertIsOnlyReadFromARemoteErrorWhoseValueIsAByte(t *testing.T) {
+	remote := func(err error) error { return &net.OpError{Op: "remote error", Err: err} }
+	for name, tc := range map[string]struct {
+		err  error
+		want Answer
+		ok   bool
+	}{
+		"a refusal to agree":               {remote(fakeAlert(40)), AnswerDeclinedByAlert, true},
+		"the same, wrapped by the caller":  {fmt.Errorf("wrapped: %w", remote(fakeAlert(70))), AnswerDeclinedByAlert, true},
+		"an alert that is not a refusal":   {remote(fakeAlert(80)), AnswerNone, false},
+		"the same number from a dial":      {&net.OpError{Op: "dial", Err: fakeAlert(40)}, AnswerNone, false},
+		"the same number from a read":      {&net.OpError{Op: "read", Err: fakeAlert(40)}, AnswerNone, false},
+		"a remote error that is no byte":   {remote(errors.New("handshake failure")), AnswerNone, false},
+		"a remote error with a wider code": {remote(wideAlert(40)), AnswerNone, false},
+		"a remote error with nothing":      {remote(nil), AnswerNone, false},
+		"no error value of that shape":     {errors.New("remote error: tls: handshake failure"), AnswerNone, false},
+		"the end of the stream":            {io.EOF, AnswerDeclinedByClose, true},
+		"the end inside a record":          {io.ErrUnexpectedEOF, AnswerDeclinedByClose, true},
+		"a reset":                          {&net.OpError{Op: "read", Err: &os.SyscallError{Syscall: "read", Err: syscall.ECONNRESET}}, AnswerDeclinedByClose, true},
+		"a broken pipe":                    {&net.OpError{Op: "write", Err: &os.SyscallError{Syscall: "write", Err: syscall.EPIPE}}, AnswerDeclinedByClose, true},
+		"a refused connection":             {&net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}, AnswerNone, false},
+		"a timeout":                        {context.DeadlineExceeded, AnswerNone, false},
+		"a cancellation":                   {context.Canceled, AnswerNone, false},
+		"a closed connection of our own":   {net.ErrClosed, AnswerNone, false},
+		"nothing":                          {nil, AnswerNone, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, ok := declineOf(tc.err)
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("declineOf = %v, %v; want %v, %v", got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+// wideAlert is a number that is not one byte wide, which no alert is.
+type wideAlert uint16
+
+func (a wideAlert) Error() string { return "a wide alert" }
+
+func TestAServerThatCutsItsAnswerShortHasEndedTheConnection(t *testing.T) {
+	// The start of a record that says it is longer than what follows, then the end
+	// of the connection: the TLS package reports the end inside a record.
+	e := newEnv(t, loopbackScope, authz.TierActiveSafe)
+	srv := e.listenRaw(func(c net.Conn, s *rawServer) {
+		readHello(c)
+		_, _ = c.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x40, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		s.drain(c)
+	})
+	res, err := e.prober(authz.TierActiveSafe).Offer(t.Context(), "127.0.0.1", srv.port, settings.TLSOffer12)
+	if err != nil || res.Answer != AnswerDeclinedByClose || res.Accepted() {
+		t.Fatalf("res %+v err %v, want a decline by closing", res, err)
+	}
+	srv.settle(t)
+}
+
+// FuzzWhatAServerSendsAfterTheHelloLeavesAnErrorOrAConsistentAnswer lets a server
+// say anything at all after it has read the hello, and ends the connection in
+// each of three ways. The door must return an error, or an answer that agrees
+// with itself: a server that sent noise is never taken to have accepted, and
+// nothing is negotiated unless it did.
+func FuzzWhatAServerSendsAfterTheHelloLeavesAnErrorOrAConsistentAnswer(f *testing.F) {
+	e := newEnv(f, loopbackScope, authz.TierActiveSafe,
+		withSettings(func(s *settings.Settings) { s.Timeouts.TLSHandshake = settings.Duration(300 * time.Millisecond) }))
+	var payload atomic.Pointer[[]byte]
+	var mode atomic.Int32
+	srv := e.listenRaw(func(c net.Conn, s *rawServer) {
+		readHello(c)
+		if p := payload.Load(); p != nil {
+			_, _ = c.Write(*p)
+		}
+		switch mode.Load() {
+		case 0: // close
+		case 1: // close the write side and wait for the client to go
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.CloseWrite()
+			}
+			s.drain(c)
+		case 2: // reset
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+		}
+	})
+	p := e.prober(authz.TierActiveSafe)
+	names := settings.KnownTLSOffers()
+
+	for _, seed := range [][]byte{
+		nil,
+		{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 40},
+		{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 80},
+		{0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00},
+		{0x16, 0x03, 0x03, 0x00, 0x40, 1, 2, 3},
+		[]byte("HTTP/1.1 400 Bad Request\r\n\r\n"),
+		{0x17, 0x03, 0x03, 0x00, 0x00},
+	} {
+		f.Add(seed, uint8(0), uint8(0))
+	}
+	f.Fuzz(func(t *testing.T, data []byte, m uint8, which uint8) {
+		if len(data) > 4096 {
+			return
+		}
+		payload.Store(&data)
+		mode.Store(int32(m % 3))
+		name := names[int(which)%len(names)]
+		res, err := p.Offer(t.Context(), "127.0.0.1", srv.port, name)
+		if err != nil {
+			if res != nil {
+				t.Fatalf("an error came with an answer: %+v %v", res, err)
+			}
+			return
+		}
+		if res.Offer != name {
+			t.Fatalf("asked %s, the answer is for %s", name, res.Offer)
+		}
+		switch res.Answer {
+		case AnswerDeclinedByAlert, AnswerDeclinedByClose:
+			if res.Version != 0 || res.CipherSuite != 0 || res.Accepted() {
+				t.Fatalf("a decline that negotiated something: %+v", res)
+			}
+		case AnswerAccepted:
+			// Noise cannot complete a handshake. If a fuzzed input ever does, it
+			// must still be within what was offered.
+			var spec offerSpec
+			for _, s := range offerSpecs() {
+				if s.name == name {
+					spec = s
+				}
+			}
+			if res.Version < spec.min || res.Version > spec.max {
+				t.Fatalf("accepted at %#x, outside the offer: %+v", res.Version, res)
+			}
+		default:
+			t.Fatalf("an answer that is not an answer: %+v", res)
+		}
+	})
 }
