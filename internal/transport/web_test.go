@@ -302,7 +302,7 @@ func TestWhyAPageFailedIsToldApartByTheError(t *testing.T) {
 		{"a rate limit beside a failed dial", errors.Join(ErrRateLimited, dialFailed), []error{ErrRateLimited}, []error{ErrNoConnection, ErrRefused}},
 		{"a request the layer would not build", fmt.Errorf("%w: no", ErrInvalidRequest), []error{ErrInvalidRequest}, []error{ErrNoConnection}},
 	} {
-		got := pageError("a.example.com", c.err)
+		got := targetError("a.example.com", c.err)
 		for _, want := range c.is {
 			if !errors.Is(got, want) {
 				t.Errorf("%s: %v does not say %v", c.name, got, want)

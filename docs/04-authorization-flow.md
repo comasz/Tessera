@@ -250,6 +250,28 @@ Each request costs one `http-get` record. A refusal after the decision, because 
 
 The result counts the pages the run asked for. As in the other runs they match the audit log when nothing was turned away before a decision, and a refusal after a decision writes two records.
 
+## TLS offers runs
+
+The TLS offers step (see the scanner spec) is a client of one door, `Prober.Offer`, and adds none of its own. It is handed a prober that the transport bound to one warrant, one run and the active-safe tier, and it can call one thing on it: put a named offer to a port. It cannot give a version range, a list of suites or a byte of the hello, it cannot look a name up, pick a tier, build a request or hold a connection. A test reads its source to keep it that way: it imports nothing that reaches a network, the offer is put in one place, which is inside no loop, and its caller is inside one loop over the offers of the settings, whose caller is inside one loop over the ports of the name. The host it asks about is always the name it was given, the port is the one it was given for that name, and the offer is the one of the loop. A second test pins that the only things read from a service result are the name, its origin and sources, and, for each port, its number, its state and whether the server said anything or completed a TLS handshake: the address a service run connected to, the banner and the certificate are not read. A third pins that the condition which leaves out a port whose server spoke first is the one written, and that a port is kept asking only when the service run saw TLS on it or an offer was accepted or answered with a TLS alert.
+
+Each offer costs the records the door writes: one `tls-offer` record, and a `dns-recheck` record when the answer is refused after its decision because the name now points at an address the warrant does not permit. An offer that is declined is recorded as one that is accepted, since the connection was made either way. An offer the transport turns away before a decision (the rate limit, a port that is not listed, an offer the settings do not list) writes none. A name the warrant does not cover that gets into a result built by hand is refused by the engine at its first offer: one refused record, no name lookup, no connection, and the rest of its offers and ports are not asked about. A warrant that ends or is revoked while a run is in progress stops it at the next decision, and because every offer looks the name up again, an address that changed since the service run is judged again, on its own.
+
+What comes back is read by what the door says and by nothing else. A completed handshake is `accepted`, and the version and the suite are written from the numbers the door returns. An alert that says the server cannot agree is `declined-alert`, a connection ended after the hello without one is `declined-closed`, and every error is `failed`, `no-answer` (the door says nothing accepted a connection) or `refused`: an error is never read as a decline, and neither is an answer the door never gives or one for another offer than the one asked. The words kept with a state are written here from what the error said, then cleaned and cut as a whole, so they are plain text of a bounded length and what a record accepts. A port nothing accepts on ends the check of that port, since the other offers would meet the same closed port; the check of the name goes on with its next port.
+
+```json
+{
+  "tcp": {
+    "tls_offers": ["tls-1.0", "tls-1.1", "tls-1.2", "tls-1.3", "suites-rc4", "suites-3des", "suites-rsa-kex"]
+  },
+  "enum": {
+    "max_hosts": 200,
+    "concurrency": 4
+  }
+}
+```
+
+`tls_offers` is both what the transport will accept and what the step puts, in that order; an empty list turns the step off. If the step's list holds a name that the transport's own copy of the list does not have, the transport turns that offer away before a decision, so nothing is recorded; the offer is `failed`, and the check of that name ends there. The two lists have to agree, which they do when both come from the same settings. `max_hosts` and `concurrency` bound the step as they do the others. The result counts the offers the run asked for, which match the audit log when nothing was turned away before a decision, and counts the names it left out for the limit, the ones with no port to ask about, and the names and ports it did not accept as plain.
+
 ## Enumeration runs
 
 The three enumeration steps run together as one run (see the scanner spec). It adds no door of its own and no way to ask for anything the steps could not: it takes one prober, bound by the transport to one warrant, one run and one tier, and hands each step a thin counter in its place that passes every call through, with the arguments it was given, and returns what came back. The record of the run reads its warrant, run and tier from the prober, so it cannot claim a run the prober was not bound to.

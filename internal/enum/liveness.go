@@ -150,7 +150,7 @@ func CheckLiveness(ctx context.Context, p Prober, plan Plan, cfg Config) (Result
 		case ctx.Err() != nil:
 			res.Hosts[i].Why = "the run was stopped before this name was reached"
 		case c.cause() != nil:
-			res.Hosts[i].Why = "the run stopped before this name was reached: " + plain(c.cause().Error())
+			res.Hosts[i].Why = plain("the run stopped before this name was reached: " + c.cause().Error())
 		}
 	}
 	return res, cause

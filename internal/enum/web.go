@@ -352,7 +352,7 @@ func ReadWeb(ctx context.Context, p WebProber, live Result, cfg WebConfig) (WebR
 			case ctx.Err() != nil:
 				er.Why = "the run was stopped before this port was reached"
 			case w.cause() != nil:
-				er.Why = "the run stopped before this port was reached: " + plain(w.cause().Error())
+				er.Why = plain("the run stopped before this port was reached: " + w.cause().Error())
 			}
 		}
 	}

@@ -321,7 +321,7 @@ func DetectServices(ctx context.Context, p ServiceProber, live Result, cfg Servi
 			case ctx.Err() != nil:
 				pr.Why = "the run was stopped before this port was reached"
 			case d.cause() != nil:
-				pr.Why = "the run stopped before this port was reached: " + plain(d.cause().Error())
+				pr.Why = plain("the run stopped before this port was reached: " + d.cause().Error())
 			}
 		}
 	}

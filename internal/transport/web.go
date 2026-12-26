@@ -178,7 +178,7 @@ func (p *Prober) Page(ctx context.Context, host string, port int, secure bool) (
 		Header: http.Header{"Accept": {pageAccept}},
 	})
 	if err != nil {
-		return nil, pageError(host, err)
+		return nil, targetError(host, err)
 	}
 	return newPage(resp, port, secure), nil
 }
@@ -202,11 +202,13 @@ func pageURL(host string, port int, secure bool) string {
 	return (&url.URL{Scheme: scheme, Host: hostport, Path: "/"}).String()
 }
 
-// pageError tells apart the failures a scanner reads differently. A name that
+// targetError tells apart the failures a scanner reads differently. A name that
 // does not exist, and a connection that was not accepted, are facts about the
 // target and carry their own error; a refusal, a rate limit and a request the
-// layer would not build already do.
-func pageError(host string, err error) error {
+// layer would not build already do. The front page door and the TLS offer door
+// both read their errors through it, so the two say the same thing about the
+// same failure.
+func targetError(host string, err error) error {
 	err = noSuchHost(host, err)
 	if errors.Is(err, ErrRefused) || errors.Is(err, ErrRateLimited) || errors.Is(err, ErrInvalidRequest) || errors.Is(err, ErrNoSuchHost) {
 		return err
