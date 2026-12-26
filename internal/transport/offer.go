@@ -230,6 +230,12 @@ func (r *OfferResult) CipherSuiteName() string {
 // answered: the connection could not be made, the server is not TLS, it did not
 // finish in time, it answered with an alert that is not a refusal of the offer, or
 // the context ended. Callers must not read an error as "declined".
+//
+// Two of those errors are facts about the target and carry their own error, as
+// they do for a front page: a name that has no address gives ErrNoSuchHost, and a
+// port nothing accepts on gives ErrNoConnection. Neither is a refusal. A caller
+// that sees ErrNoConnection knows the offer never reached a server, and may stop
+// asking that port; any other error leaves the next offer a fair question.
 func (p *Prober) Offer(ctx context.Context, host string, port int, offer string) (*OfferResult, error) {
 	spec, err := p.layer.offerNamed(offer)
 	if err != nil {
@@ -262,7 +268,7 @@ func (p *Prober) Offer(ctx context.Context, host string, port int, offer string)
 			return nil
 		})
 	if err != nil {
-		return nil, err
+		return nil, targetError(host, err)
 	}
 	return out, nil
 }

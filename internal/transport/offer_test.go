@@ -606,6 +606,45 @@ func TestAnOfferIsNotAnsweredByAServerThatIsNotTLSOrDoesNotFinish(t *testing.T) 
 	}
 }
 
+func TestAnOfferToAClosedPortOrAMissingNameIsAFactAboutThemAndNotAnUnansweredOffer(t *testing.T) {
+	// A caller that is told "nothing accepted a connection" may stop asking a
+	// port. One that is told only "the server did not answer" cannot tell a closed
+	// port from a server that does not like this offer, and must go on asking.
+	e := newEnv(t, []string{"*.example.com", "127.0.0.1"}, authz.TierActiveSafe, pageDNS())
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	e.layer.ports[closedPort] = struct{}{}
+	p := e.prober(authz.TierActiveSafe)
+
+	res, err := p.Offer(t.Context(), "app.example.com", closedPort, settings.TLSOffer12)
+	if res != nil || !errors.Is(err, ErrNoConnection) || errors.Is(err, ErrRefused) || errors.Is(err, ErrNoSuchHost) {
+		t.Errorf("a closed port: res %v err %v", res, err)
+	}
+	res, err = p.Offer(t.Context(), "gone.example.com", closedPort, settings.TLSOffer12)
+	if res != nil || !errors.Is(err, ErrNoSuchHost) || errors.Is(err, ErrRefused) || errors.Is(err, ErrNoConnection) {
+		t.Errorf("a name with no address: res %v err %v", res, err)
+	}
+	// Both were decided and recorded as allowed: nothing was refused.
+	recs := e.records()
+	if len(recs) != 2 || recs[0].Entry.Outcome != authz.OutcomeAllowed || recs[1].Entry.Outcome != authz.OutcomeAllowed {
+		t.Fatalf("records: %+v", recs)
+	}
+
+	// A server that is there and does not answer the offer is still not a closed
+	// port: the connection was made.
+	e2 := newEnv(t, loopbackScope, authz.TierActiveSafe)
+	srv := e2.listenRaw(speaks("HTTP/1.1 400 Bad Request\r\n\r\n"))
+	_, err = e2.prober(authz.TierActiveSafe).Offer(t.Context(), "127.0.0.1", srv.port, settings.TLSOffer10)
+	if err == nil || errors.Is(err, ErrNoConnection) || errors.Is(err, ErrNoSuchHost) || errors.Is(err, ErrRefused) {
+		t.Errorf("a server that is not TLS: err = %v", err)
+	}
+	srv.settle(t)
+}
+
 func TestAnOfferThatIsCancelledReportsTheCancellationNotADecline(t *testing.T) {
 	e := newEnv(t, loopbackScope, authz.TierActiveSafe)
 	srv := e.listenRaw(silent)
