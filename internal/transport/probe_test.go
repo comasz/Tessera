@@ -285,8 +285,8 @@ func TestAProbeWithACancelledContextSendsNothingAndRecordsNothing(t *testing.T) 
 	}
 }
 
-// The two kinds of probe are held to the same rules, so each refusal is run
-// through both.
+// The kinds of probe are held to the same rules, so each refusal is run through
+// every one.
 
 type probeKind struct {
 	name string
@@ -300,6 +300,12 @@ var probeKinds = []probeKind{
 	}},
 	{"handshake", func(p *Prober, ctx context.Context, host string, port int) error {
 		_, err := p.Handshake(ctx, host, port, HandshakeOptions{})
+		return err
+	}},
+	// An offer is a handshake of a fixed kind. It is held to every rule of the
+	// raw doors, and its refusals are the same.
+	{"offer", func(p *Prober, ctx context.Context, host string, port int) error {
+		_, err := p.Offer(ctx, host, port, settings.TLSOffer12)
 		return err
 	}},
 	// A front page is asked for over the HTTP client, behind its own binding, and

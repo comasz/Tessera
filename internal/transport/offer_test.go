@@ -1,0 +1,789 @@
+package transport
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/comasz/tessera/internal/authz"
+	"github.com/comasz/tessera/internal/settings"
+)
+
+// helloLog records what each client hello said, as the server saw it, so a test
+// can prove what an offer put on the wire and not only what came back.
+type helloLog struct {
+	mu     sync.Mutex
+	hellos []helloSeen
+}
+
+type helloSeen struct {
+	versions []uint16
+	suites   []uint16
+	sni      string
+}
+
+func (h *helloLog) watch(c *tls.Config) {
+	prev := c.GetConfigForClient
+	c.GetConfigForClient = func(ch *tls.ClientHelloInfo) (*tls.Config, error) {
+		h.mu.Lock()
+		h.hellos = append(h.hellos, helloSeen{
+			versions: slices.Clone(ch.SupportedVersions),
+			suites:   slices.Clone(ch.CipherSuites),
+			sni:      ch.ServerName,
+		})
+		h.mu.Unlock()
+		if prev != nil {
+			return prev(ch)
+		}
+		return nil, nil
+	}
+}
+
+func (h *helloLog) all() []helloSeen {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.hellos)
+}
+
+// serverKinds are the TLS servers the offers are put to. Each says how the
+// server is set up and which offers it must accept.
+type serverKind struct {
+	name  string
+	setup func(c *tls.Config)
+	// accepts lists the offers the server completes a handshake for; every other
+	// offer must be declined with an alert.
+	accepts map[string]bool
+}
+
+// suiteExistsIn says whether the tls package knows the suite in some version
+// from lo to hi.
+func suiteExistsIn(id, lo, hi uint16) bool {
+	for _, list := range [][]*tls.CipherSuite{tls.CipherSuites(), tls.InsecureCipherSuites()} {
+		for _, s := range list {
+			if s.ID != id {
+				continue
+			}
+			for _, v := range s.SupportedVersions {
+				if v >= lo && v <= hi {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func allSuiteIDs() []uint16 {
+	var ids []uint16
+	for _, s := range tls.CipherSuites() {
+		ids = append(ids, s.ID)
+	}
+	for _, s := range tls.InsecureCipherSuites() {
+		ids = append(ids, s.ID)
+	}
+	return ids
+}
+
+var serverKinds = []serverKind{
+	{
+		name:    "a modern server (TLS 1.2 and 1.3, the default suites)",
+		setup:   func(*tls.Config) {},
+		accepts: map[string]bool{settings.TLSOffer12: true, settings.TLSOffer13: true},
+	},
+	{
+		name: "a server that still takes everything",
+		setup: func(c *tls.Config) {
+			c.MinVersion = tls.VersionTLS10
+			c.CipherSuites = allSuiteIDs()
+		},
+		accepts: map[string]bool{
+			settings.TLSOffer10: true, settings.TLSOffer11: true, settings.TLSOffer12: true, settings.TLSOffer13: true,
+			settings.TLSOfferRC4: true, settings.TLSOffer3DES: true, settings.TLSOfferRSAKex: true,
+		},
+	},
+	{
+		// The case a version offer with the default suites would get wrong: the
+		// server speaks TLS 1.0, but only through RC4, which the default list
+		// leaves out. It must still be found to accept TLS 1.0.
+		name: "a TLS 1.0 server whose only suite is RC4",
+		setup: func(c *tls.Config) {
+			c.MinVersion, c.MaxVersion = tls.VersionTLS10, tls.VersionTLS10
+			c.CipherSuites = []uint16{tls.TLS_RSA_WITH_RC4_128_SHA}
+		},
+		accepts: map[string]bool{settings.TLSOffer10: true, settings.TLSOfferRC4: true},
+	},
+	{
+		name: "a TLS 1.1 server with a CBC suite and RSA key exchange",
+		setup: func(c *tls.Config) {
+			c.MinVersion, c.MaxVersion = tls.VersionTLS11, tls.VersionTLS11
+			c.CipherSuites = []uint16{tls.TLS_RSA_WITH_AES_128_CBC_SHA}
+		},
+		accepts: map[string]bool{settings.TLSOffer11: true, settings.TLSOfferRSAKex: true},
+	},
+	{
+		name: "a TLS 1.2 server with only Triple DES",
+		setup: func(c *tls.Config) {
+			c.MinVersion, c.MaxVersion = tls.VersionTLS12, tls.VersionTLS12
+			c.CipherSuites = []uint16{tls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA}
+		},
+		accepts: map[string]bool{settings.TLSOffer12: true, settings.TLSOffer3DES: true},
+	},
+	{
+		name: "a TLS 1.2 server with only RSA key exchange",
+		setup: func(c *tls.Config) {
+			c.MinVersion, c.MaxVersion = tls.VersionTLS12, tls.VersionTLS12
+			c.CipherSuites = []uint16{tls.TLS_RSA_WITH_AES_128_GCM_SHA256}
+		},
+		accepts: map[string]bool{settings.TLSOffer12: true, settings.TLSOfferRSAKex: true},
+	},
+	{
+		name: "a TLS 1.3-only server",
+		setup: func(c *tls.Config) {
+			c.MinVersion = tls.VersionTLS13
+		},
+		accepts: map[string]bool{settings.TLSOffer13: true},
+	},
+}
+
+func TestEveryOfferIsAnsweredTheWayTheServerIsSetUp(t *testing.T) {
+	for _, sk := range serverKinds {
+		t.Run(sk.name, func(t *testing.T) {
+			e := newEnv(t, loopbackScope, authz.TierActiveSafe)
+			srv := e.listenTLS(true, sk.setup)
+			p := e.prober(authz.TierActiveSafe)
+
+			for _, spec := range offerSpecs() {
+				res, err := p.Offer(t.Context(), "127.0.0.1", srv.port, spec.name)
+				if err != nil {
+					t.Fatalf("%s: %v", spec.name, err)
+				}
+				if res.Offer != spec.name || int(res.Port) != srv.port || res.Addr.String() != "127.0.0.1" {
+					t.Fatalf("%s: the answer says %q at %v:%d", spec.name, res.Offer, res.Addr, res.Port)
+				}
+				if want := sk.accepts[spec.name]; res.Accepted() != want {
+					t.Errorf("%s: accepted = %v (%v), want %v", spec.name, res.Accepted(), res.Answer, want)
+					continue
+				}
+				if !res.Accepted() {
+					// A modern TLS stack says no with an alert, and says nothing
+					// is negotiated.
+					if res.Answer != AnswerDeclinedByAlert || res.Version != 0 || res.CipherSuite != 0 ||
+						res.VersionName() != "" || res.CipherSuiteName() != "" {
+						t.Errorf("%s: declined as %+v, want an alert and nothing negotiated", spec.name, res)
+					}
+					continue
+				}
+				// Whatever was negotiated is within what the offer held.
+				if res.Version < spec.min || res.Version > spec.max {
+					t.Errorf("%s: negotiated %s, outside what was offered", spec.name, res.VersionName())
+				}
+				if res.Version < tls.VersionTLS13 && !slices.Contains(spec.suites, res.CipherSuite) {
+					t.Errorf("%s: negotiated %s, which the offer did not hold", spec.name, res.CipherSuiteName())
+				}
+				if spec.min == spec.max && res.Version != spec.min {
+					t.Errorf("%s: negotiated %s", spec.name, res.VersionName())
+				}
+				if res.VersionName() == "" || strings.HasPrefix(res.CipherSuiteName(), "0x") {
+					t.Errorf("%s: names %q, %q", spec.name, res.VersionName(), res.CipherSuiteName())
+				}
+			}
+			srv.settle(t)
+			if got := srv.received.Load(); got != 0 {
+				t.Fatalf("%d bytes of application data were sent: an offer sends none", got)
+			}
+		})
+	}
+}
+
+func TestAVersionOfferFindsATLS10ServerThatOnlyKnowsRC4(t *testing.T) {
+	// The negotiated suite of an accepted version offer is part of the answer, so
+	// a posture check can see that the old version came with a weak suite.
+	e := newEnv(t, loopbackScope, authz.TierActiveSafe)
+	srv := e.listenTLS(true, serverKinds[2].setup)
+	res, err := e.prober(authz.TierActiveSafe).Offer(t.Context(), "127.0.0.1", srv.port, settings.TLSOffer10)
+	if err != nil || !res.Accepted() {
+		t.Fatalf("res %+v err %v", res, err)
+	}
+	if res.Version != tls.VersionTLS10 || res.CipherSuite != tls.TLS_RSA_WITH_RC4_128_SHA ||
+		res.VersionName() != "TLS 1.0" || res.CipherSuiteName() != "TLS_RSA_WITH_RC4_128_SHA" {
+		t.Fatalf("negotiated %s with %s", res.VersionName(), res.CipherSuiteName())
+	}
+}
+
+func TestWhatAnOfferPutsOnTheWireIsExactlyTheOffer(t *testing.T) {
+	// The server records the hello it received. It lists the versions and the
+	// suites the offer holds and no others, whatever the server answered.
+	e := newEnv(t, loopbackScope, authz.TierActiveSafe)
+	var log helloLog
+	srv := e.listenTLS(true, func(c *tls.Config) {
+		c.MinVersion = tls.VersionTLS10
+		c.CipherSuites = allSuiteIDs()
+		log.watch(c)
+	})
+	p := e.prober(authz.TierActiveSafe)
+	specs := offerSpecs()
+	for _, spec := range specs {
+		if _, err := p.Offer(t.Context(), "127.0.0.1", srv.port, spec.name); err != nil {
+			t.Fatalf("%s: %v", spec.name, err)
+		}
+	}
+	srv.settle(t)
+	hellos := log.all()
+	if len(hellos) != len(specs) {
+		t.Fatalf("%d hellos for %d offers", len(hellos), len(specs))
+	}
+	for i, spec := range specs {
+		h := hellos[i]
+		var wantVersions []uint16
+		for v := spec.max; v >= spec.min; v-- {
+			wantVersions = append(wantVersions, v)
+		}
+		if !slices.Equal(h.versions, wantVersions) {
+			t.Errorf("%s: versions offered %#x, want %#x", spec.name, h.versions, wantVersions)
+		}
+		// The TLS package leaves out of a hello the suites that do not exist in any
+		// version it offers (a TLS 1.0 hello has no GCM suites).
+		var wantSuites []uint16
+		for _, id := range spec.suites {
+			if suiteExistsIn(id, spec.min, spec.max) {
+				wantSuites = append(wantSuites, id)
+			}
+		}
+		if spec.max == tls.VersionTLS13 {
+			// A TLS 1.3 client has no say in its suites: they are the package's.
+			wantSuites = []uint16{tls.TLS_AES_128_GCM_SHA256, tls.TLS_AES_256_GCM_SHA384, tls.TLS_CHACHA20_POLY1305_SHA256}
+		}
+		got := slices.Clone(h.suites)
+		slices.Sort(got)
+		slices.Sort(wantSuites)
+		if !slices.Equal(got, wantSuites) {
+			t.Errorf("%s: suites offered %#x, want %#x", spec.name, got, wantSuites)
+		}
+		if h.sni != "" {
+			t.Errorf("%s: a server name %q was sent for an address", spec.name, h.sni)
+		}
+	}
+}
+
+func TestAnOfferToANameSendsTheNameAsTheServerName(t *testing.T) {
+	e := newEnv(t, []string{"app.example.com", "127.0.0.1"}, authz.TierActiveSafe,
+		withDNS(map[string]string{"app.example.com": "127.0.0.1"}))
+	var log helloLog
+	srv := e.listenTLS(true, log.watch)
+	for _, host := range []string{"app.example.com", "app.example.com."} {
+		if _, err := e.prober(authz.TierActiveSafe).Offer(t.Context(), host, srv.port, settings.TLSOffer12); err != nil {
+			t.Fatalf("%s: %v", host, err)
+		}
+	}
+	hellos := log.all()
+	if len(hellos) != 2 || hellos[0].sni != "app.example.com" || hellos[1].sni != "app.example.com" {
+		t.Fatalf("server names sent: %+v", hellos)
+	}
+}
+
+func TestEachOfferIsOneConnectionAndOneRecordWhetherAcceptedOrNot(t *testing.T) {
+	e := newEnv(t, loopbackScope, authz.TierActiveSafe)
+	srv := e.listenTLS(true, nil) // a modern server: some are accepted, some are not
+	p := e.prober(authz.TierActiveSafe)
+	var accepted int
+	for i, spec := range offerSpecs() {
+		res, err := p.Offer(t.Context(), "127.0.0.1", srv.port, spec.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Accepted() {
+			accepted++
+		}
+		srv.settle(t)
+		if got := srv.accepted.Load(); got != int64(i+1) {
+			t.Fatalf("after offer %d the server has %d connections", i+1, got)
+		}
+		recs := e.records()
+		if len(recs) != i+1 {
+			t.Fatalf("after offer %d there are %d records", i+1, len(recs))
+		}
+		r := recs[i].Entry
+		wantDetail := "TLS offer " + spec.name + " on port " + itoa(srv.port) + ": " + spec.what
+		if r.Action != "tls-offer" || r.Outcome != authz.OutcomeAllowed || r.Tier != "active-safe" ||
+			r.WarrantID != "w-1" || r.RunID != "run-1" || r.Target != "127.0.0.1" || r.Detail != wantDetail {
+			t.Fatalf("record %d: %+v, want detail %q", i, r, wantDetail)
+		}
+	}
+	if accepted != 2 {
+		t.Fatalf("a modern server accepted %d of the offers, want 2", accepted)
+	}
+	// The label other code reads the log by is the one the door writes.
+	if action := ActionOffer; action != "tls-offer" {
+		t.Fatalf("ActionOffer = %q", action)
+	}
+}
+
+func TestAnOfferTheTransportDoesNotKnowOrTheSettingsDoNotListIsRefusedBeforeAnything(t *testing.T) {
+	long := strings.Repeat("a", 5000)
+	for name, offer := range map[string]string{
+		"empty":                 "",
+		"another case":          "TLS-1.2",
+		"a trailing space":      "tls-1.2 ",
+		"a leading space":       " tls-1.2",
+		"a line break":          "tls-1.2\n",
+		"a NUL":                 "tls-1.2\x00",
+		"a version that is not": "tls-1.4",
+		"SSL 3.0":               "ssl-3.0",
+		"two names":             "tls-1.2,tls-1.3",
+		"a path":                "../tls-1.2",
+		"a version as a number": "0x0303",
+		"something long":        long,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, loopbackScope, authz.TierActiveSafe)
+			srv := e.listenTLS(true, nil)
+			res, err := e.prober(authz.TierActiveSafe).Offer(t.Context(), "127.0.0.1", srv.port, offer)
+			if res != nil || !errors.Is(err, ErrInvalidRequest) || errors.Is(err, ErrRefused) {
+				t.Fatalf("res %v err %v, want an invalid request", res, err)
+			}
+			if !strings.Contains(err.Error(), "is not a TLS offer") || len(err.Error()) > 400 {
+				t.Fatalf("err (%d bytes) = %v", len(err.Error()), err)
+			}
+			if srv.accepted.Load() != 0 || len(e.records()) != 0 || len(e.resolver.Calls()) != 0 {
+				t.Fatal("an offer that cannot be made reached the network, a resolver or the audit log")
+			}
+		})
+	}
+}
+
+func TestAnOfferTheOperatorHasNotListedIsNotAsked(t *testing.T) {
+	for name, listed := range map[string][]string{
+		"only 1.2":   {settings.TLSOffer12},
+		"none":       {},
+		"no 1.2":     {settings.TLSOffer10, settings.TLSOffer13},
+		"only weak":  {settings.TLSOfferRC4, settings.TLSOffer3DES},
+		"just 1.0":   {settings.TLSOffer10},
+		"all but 12": {settings.TLSOffer10, settings.TLSOffer11, settings.TLSOffer13, settings.TLSOfferRC4, settings.TLSOffer3DES, settings.TLSOfferRSAKex},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, loopbackScope, authz.TierActiveSafe,
+				withSettings(func(s *settings.Settings) { s.TCP.TLSOffers = listed }))
+			srv := e.listenTLS(true, func(c *tls.Config) {
+				c.MinVersion = tls.VersionTLS10
+				c.CipherSuites = allSuiteIDs()
+			})
+			p := e.prober(authz.TierActiveSafe)
+			var asked int64
+			for _, spec := range offerSpecs() {
+				res, err := p.Offer(t.Context(), "127.0.0.1", srv.port, spec.name)
+				if slices.Contains(listed, spec.name) {
+					if err != nil || !res.Accepted() {
+						t.Fatalf("%s is listed and was not answered: %v %v", spec.name, res, err)
+					}
+					asked++
+					continue
+				}
+				if res != nil || !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "tcp.tls_offers") {
+					t.Fatalf("%s is not listed: res %v err %v", spec.name, res, err)
+				}
+			}
+			srv.settle(t)
+			if srv.accepted.Load() != asked || int64(len(e.records())) != asked {
+				t.Fatalf("%d connections and %d records for %d offers asked", srv.accepted.Load(), len(e.records()), asked)
+			}
+		})
+	}
+}
+
+func TestChangingTheSettingsAfterTheLayerIsBuiltDoesNotWidenTheOffers(t *testing.T) {
+	// The layer copies the list. A caller that kept the slice it passed in cannot
+	// switch an offer on by writing to it.
+	listed := []string{settings.TLSOffer12}
+	e := newEnv(t, loopbackScope, authz.TierActiveSafe,
+		withSettings(func(s *settings.Settings) { s.TCP.TLSOffers = listed }))
+	srv := e.listenTLS(true, func(c *tls.Config) { c.MinVersion = tls.VersionTLS10; c.CipherSuites = allSuiteIDs() })
+	listed[0] = settings.TLSOffer10
+
+	p := e.prober(authz.TierActiveSafe)
+	if _, err := p.Offer(t.Context(), "127.0.0.1", srv.port, settings.TLSOffer10); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("an offer switched on after the layer was built was asked: %v", err)
+	}
+	if res, err := p.Offer(t.Context(), "127.0.0.1", srv.port, settings.TLSOffer12); err != nil || !res.Accepted() {
+		t.Fatalf("the offer that was listed when the layer was built: %v %v", res, err)
+	}
+}
+
+func TestACallerCannotChangeWhatAnOfferHolds(t *testing.T) {
+	// The list is built afresh every time, so a change to one copy is gone.
+	first := offerSpecs()
+	for i := range first {
+		first[i].name, first[i].min, first[i].max, first[i].what = "x", 0, 0, "x"
+		for j := range first[i].suites {
+			first[i].suites[j] = 0
+		}
+	}
+	for i, spec := range offerSpecs() {
+		if spec.name != settings.KnownTLSOffers()[i] || spec.max == 0 || spec.what == "x" || slices.Contains(spec.suites, 0) {
+			t.Fatalf("offer %d was changed through an earlier copy: %+v", i, spec)
+		}
+	}
+}
+
+// What a server that is not willing says, and how it says it.
+
+// readHello reads one TLS record from the client, which is its hello.
+func readHello(c net.Conn) {
+	hdr := make([]byte, 5)
+	if _, err := io.ReadFull(c, hdr); err != nil {
+		return
+	}
+	body := make([]byte, int(hdr[3])<<8|int(hdr[4]))
+	_, _ = io.ReadFull(c, body)
+}
+
+// alertsWith reads the hello and answers with a fatal TLS alert.
+func alertsWith(code byte) func(net.Conn, *rawServer) {
+	return func(c net.Conn, s *rawServer) {
+		readHello(c)
+		_, _ = c.Write([]byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, code})
+		s.drain(c)
+	}
+}
+
+func TestOnlyAnAlertThatSaysTheServerCannotAgreeIsADecline(t *testing.T) {
+	const (
+		closeNotify         = 0
+		unexpectedMessage   = 10
+		handshakeFailure    = 40
+		illegalParameter    = 47
+		decodeError         = 50
+		protocolVersion     = 70
+		insufficientSecure  = 71
+		internalError       = 80
+		inappropriateFallbk = 86
+		missingExtension    = 109
+		unrecognizedName    = 112
+		noApplicationProto  = 120
+	)
+	for name, tc := range map[string]struct {
+		code byte
+		want Answer // AnswerNone: the offer was not answered, an error
+	}{
+		"handshake failure":                {handshakeFailure, AnswerDeclinedByAlert},
+		"protocol version":                 {protocolVersion, AnswerDeclinedByAlert},
+		"insufficient security":            {insufficientSecure, AnswerDeclinedByAlert},
+		"unexpected message":               {unexpectedMessage, AnswerNone},
+		"illegal parameter":                {illegalParameter, AnswerNone},
+		"decode error":                     {decodeError, AnswerNone},
+		"internal error":                   {internalError, AnswerNone},
+		"inappropriate fallback":           {inappropriateFallbk, AnswerNone},
+		"missing extension":                {missingExtension, AnswerNone},
+		"a name it does not know":          {unrecognizedName, AnswerNone},
+		"no application protocol":          {noApplicationProto, AnswerNone},
+		"an alert nobody assigned":         {250, AnswerNone},
+		"a close notice is a close":        {closeNotify, AnswerDeclinedByClose},
+		"neighbour below handshake fail":   {handshakeFailure - 1, AnswerNone},
+		"neighbour above handshake fail":   {handshakeFailure + 1, AnswerNone},
+		"neighbour below protocol version": {protocolVersion - 1, AnswerNone},
+		"neighbour above insufficient":     {insufficientSecure + 1, AnswerNone},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, loopbackScope, authz.TierActiveSafe)
+			srv := e.listenRaw(alertsWith(tc.code))
+			res, err := e.prober(authz.TierActiveSafe).Offer(t.Context(), "127.0.0.1", srv.port, settings.TLSOffer12)
+			srv.settle(t)
+			if tc.want == AnswerNone {
+				if res != nil || err == nil || errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "did not complete a TLS handshake") {
+					t.Fatalf("res %v err %v, want an error: the offer was not answered", res, err)
+				}
+			} else if err != nil || res.Answer != tc.want || res.Accepted() {
+				t.Fatalf("res %+v err %v, want %v", res, err, tc.want)
+			}
+			// The connection was made and decided, so it is recorded either way.
+			if recs := e.records(); len(recs) != 1 || recs[0].Entry.Outcome != authz.OutcomeAllowed {
+				t.Fatalf("records: %+v", recs)
+			}
+		})
+	}
+}
+
+func TestEveryAlertNumberIsJudgedByTheSameRule(t *testing.T) {
+	// One server answers each connection with the next alert number, so every
+	// number from 0 to 255 is put through the real handshake. Only 40, 70 and 71
+	// (RFC 8446 section 6: handshake_failure, protocol_version,
+	// insufficient_security) are a server saying it cannot agree, and 0 is a close.
+	e := newEnv(t, loopbackScope, authz.TierActiveSafe)
+	var mu sync.Mutex
+	var next byte
+	srv := e.listenRaw(func(c net.Conn, s *rawServer) {
+		mu.Lock()
+		code := next
+		next++
+		mu.Unlock()
+		alertsWith(code)(c, s)
+	})
+	p := e.prober(authz.TierActiveSafe)
+	for code := range 256 {
+		res, err := p.Offer(t.Context(), "127.0.0.1", srv.port, settings.TLSOffer12)
+		switch code {
+		case 40, 70, 71:
+			if err != nil || res.Answer != AnswerDeclinedByAlert {
+				t.Errorf("alert %d: res %+v err %v, want a decline by alert", code, res, err)
+			}
+		case 0:
+			if err != nil || res.Answer != AnswerDeclinedByClose {
+				t.Errorf("alert %d: res %+v err %v, want a decline by closing", code, res, err)
+			}
+		default:
+			if err == nil || res != nil {
+				t.Errorf("alert %d: res %+v err %v, want an error", code, res, err)
+			}
+		}
+	}
+	srv.settle(t)
+	if got := len(e.records()); got != 256 {
+		t.Fatalf("%d records for 256 offers", got)
+	}
+}
+
+func TestAServerThatEndsTheConnectionDeclinesByClosing(t *testing.T) {
+	resets := func(c net.Conn, _ *rawServer) {
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0) // closing now sends a reset, not a close
+		}
+	}
+	for name, handler := range map[string]func(net.Conn, *rawServer){
+		"closes at once":         func(net.Conn, *rawServer) {},
+		"closes after the hello": func(c net.Conn, _ *rawServer) { readHello(c) },
+		"resets at once":         resets,
+		"resets after the hello": func(c net.Conn, s *rawServer) { readHello(c); resets(c, s) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, loopbackScope, authz.TierActiveSafe)
+			srv := e.listenRaw(handler)
+			p := e.prober(authz.TierActiveSafe)
+			// Every shape of offer meets the same ending, including a TLS 1.3 one,
+			// which the TLS package may report as a failed write.
+			for _, spec := range offerSpecs() {
+				res, err := p.Offer(t.Context(), "127.0.0.1", srv.port, spec.name)
+				if err != nil || res.Answer != AnswerDeclinedByClose || res.Accepted() || res.Version != 0 {
+					t.Fatalf("%s: res %+v err %v, want a decline by closing", spec.name, res, err)
+				}
+			}
+		})
+	}
+}
+
+func TestAnOfferIsNotAnsweredByAServerThatIsNotTLSOrDoesNotFinish(t *testing.T) {
+	e := newEnv(t, loopbackScope, authz.TierActiveSafe,
+		withSettings(func(s *settings.Settings) { s.Timeouts.TLSHandshake = settings.Duration(150 * time.Millisecond) }))
+	p := e.prober(authz.TierActiveSafe)
+
+	for name, handler := range map[string]func(net.Conn, *rawServer){
+		"a mail server":              speaks("220 mail.example.com ESMTP\r\n"),
+		"a web server in plain text": speaks("HTTP/1.1 400 Bad Request\r\n\r\n"),
+		"a record that is not TLS":   speaks("\x16\x03\x03\xff\xff garbage"),
+		"a server that says nothing": silent,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := e.listenRaw(handler)
+			start := time.Now()
+			res, err := p.Offer(t.Context(), "127.0.0.1", srv.port, settings.TLSOffer10)
+			if res != nil || err == nil || errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "did not complete a TLS handshake") {
+				t.Fatalf("res %v err %v, want an error: nothing was learned", res, err)
+			}
+			if time.Since(start) > 5*time.Second {
+				t.Fatal("the offer outlived the handshake timeout")
+			}
+			srv.settle(t)
+		})
+	}
+}
+
+func TestAnOfferThatIsCancelledReportsTheCancellationNotADecline(t *testing.T) {
+	e := newEnv(t, loopbackScope, authz.TierActiveSafe)
+	srv := e.listenRaw(silent)
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	res, err := e.prober(authz.TierActiveSafe).Offer(ctx, "127.0.0.1", srv.port, settings.TLSOffer12)
+	if res != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("res %v err %v", res, err)
+	}
+	srv.settle(t)
+
+	// A context that had ended before the offer was made sends nothing and
+	// records nothing.
+	e = newEnv(t, loopbackScope, authz.TierActiveSafe)
+	tlsSrv := e.listenTLS(true, nil)
+	ctx, cancel = context.WithCancel(t.Context())
+	cancel()
+	if _, err := e.prober(authz.TierActiveSafe).Offer(ctx, "127.0.0.1", tlsSrv.port, settings.TLSOffer12); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	if tlsSrv.accepted.Load() != 0 || len(e.records()) != 0 {
+		t.Fatal("an offer whose context had ended connected or was recorded as allowed")
+	}
+}
+
+func TestOffersCanBeMadeAtTheSameTimeAndStayApart(t *testing.T) {
+	e := newEnv(t, loopbackScope, authz.TierActiveSafe)
+	srv := e.listenTLS(true, serverKinds[1].setup) // takes everything
+	p := e.prober(authz.TierActiveSafe)
+	specs := offerSpecs()
+	var wg sync.WaitGroup
+	results := make([]*OfferResult, len(specs)*3)
+	errs := make([]error, len(results))
+	for i := range results {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i], errs[i] = p.Offer(t.Context(), "127.0.0.1", srv.port, specs[i%len(specs)].name)
+		}()
+	}
+	wg.Wait()
+	for i, res := range results {
+		spec := specs[i%len(specs)]
+		if errs[i] != nil || res.Offer != spec.name || !res.Accepted() || res.Version < spec.min || res.Version > spec.max {
+			t.Fatalf("offer %d (%s): %+v %v", i, spec.name, res, errs[i])
+		}
+	}
+	if got := len(e.records()); got != len(results) {
+		t.Fatalf("%d records for %d offers", got, len(results))
+	}
+}
+
+func TestARefusedOfferIsRecordedOnceAndNothingIsSent(t *testing.T) {
+	e := newEnv(t, []string{"10.9.0.0/30"}, authz.TierActiveSafe)
+	srv := e.listenTLS(true, nil)
+	_, err := e.prober(authz.TierActiveSafe).Offer(t.Context(), "127.0.0.1", srv.port, settings.TLSOffer10)
+	wantRefused(t, err, authz.ErrOutOfScope)
+	if srv.accepted.Load() != 0 {
+		t.Fatal("a host no warrant covers was contacted")
+	}
+	recs := e.records()
+	if len(recs) != 1 || recs[0].Entry.Action != "tls-offer" || recs[0].Entry.Outcome != authz.OutcomeRefused ||
+		recs[0].Entry.Detail != "TLS offer tls-1.0 on port "+itoa(srv.port)+": TLS 1.0 alone, with every cipher suite for it" {
+		t.Fatalf("records: %+v", recs)
+	}
+}
+
+func TestADeclineByAnAlertAndAnAcceptedHandshakeBothCloseTheConnection(t *testing.T) {
+	// A server that has been answered, one way or the other, is left alone: the
+	// connection is ended from our side, so the server's handler returns.
+	e := newEnv(t, loopbackScope, authz.TierActiveSafe)
+	srv := e.listenTLS(true, nil)
+	p := e.prober(authz.TierActiveSafe)
+	for _, name := range []string{settings.TLSOffer10, settings.TLSOffer13} {
+		if _, err := p.Offer(t.Context(), "127.0.0.1", srv.port, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv.settle(t)
+	if srv.finished.Load() != 2 {
+		t.Fatalf("%d of 2 connections ended", srv.finished.Load())
+	}
+}
+
+// FuzzAnOfferNameIsKnownExactlyOrRefusedInPlainWords holds the one thing a
+// caller gives an offer, its name: only an exact name from the list is an offer,
+// and any other string is refused with a short message that holds no raw control
+// character, whatever it was.
+func FuzzAnOfferNameIsKnownExactlyOrRefusedInPlainWords(f *testing.F) {
+	seeds := append(settings.KnownTLSOffers(), "", "TLS-1.0", "tls-1.0 ", "tls-1.0\n", "tls-1.0\x00", "suites-rc4,suites-3des",
+		"tls-1."+string(rune(0x660)), "t"+string(rune(0x200b))+"ls-1.0", strings.Repeat("a", 3000), "\x1b[2J",
+		string(rune(0xff54))+"ls-1.0")
+	for _, n := range seeds {
+		f.Add(n)
+	}
+	l := &Layer{offers: offerNames(settings.Default().TCP)}
+	known := settings.KnownTLSOffers()
+	f.Fuzz(func(t *testing.T, name string) {
+		spec, err := l.offerNamed(name)
+		if slices.Contains(known, name) {
+			if err != nil || spec.name != name {
+				t.Fatalf("%q: spec %q err %v", name, spec.name, err)
+			}
+			return
+		}
+		if err == nil || !errors.Is(err, ErrInvalidRequest) || spec.name != "" || len(spec.suites) != 0 {
+			t.Fatalf("%q was taken for an offer: %+v %v", name, spec, err)
+		}
+		msg := err.Error()
+		if len(msg) > 400 {
+			t.Fatalf("the message is %d bytes", len(msg))
+		}
+		for _, r := range msg {
+			if r < 0x20 || r == 0x7f {
+				t.Fatalf("the message holds the control character %q: %q", r, msg)
+			}
+		}
+	})
+}
+
+func TestAResultThatWasNeverFilledInClaimsNothing(t *testing.T) {
+	// The zero value of an answer is no answer, so a result built by mistake
+	// cannot be read as a server accepting a weak protocol.
+	var r OfferResult
+	if r.Accepted() || r.Answer != AnswerNone || r.VersionName() != "" || r.CipherSuiteName() != "" {
+		t.Fatalf("an empty result says %+v", r)
+	}
+	r = OfferResult{Version: tls.VersionTLS10, CipherSuite: tls.TLS_RSA_WITH_RC4_128_SHA}
+	if r.Accepted() || r.VersionName() != "" || r.CipherSuiteName() != "" {
+		t.Fatalf("a result with numbers and no answer names them: %q %q", r.VersionName(), r.CipherSuiteName())
+	}
+	for _, a := range []Answer{AnswerDeclinedByAlert, AnswerDeclinedByClose} {
+		r := OfferResult{Answer: a, Version: tls.VersionTLS12, CipherSuite: tls.TLS_RSA_WITH_RC4_128_SHA}
+		if r.Accepted() || r.VersionName() != "" || r.CipherSuiteName() != "" {
+			t.Fatalf("%v names what was negotiated", a)
+		}
+	}
+	r = OfferResult{Answer: AnswerAccepted, Version: tls.VersionTLS10, CipherSuite: tls.TLS_RSA_WITH_RC4_128_SHA}
+	if !r.Accepted() || r.VersionName() != "TLS 1.0" || r.CipherSuiteName() != "TLS_RSA_WITH_RC4_128_SHA" {
+		t.Fatalf("an accepted result says %q %q", r.VersionName(), r.CipherSuiteName())
+	}
+}
+
+func TestEachAnswerHasItsOwnWordsAndNoneIsAnAcceptance(t *testing.T) {
+	seen := map[string]Answer{}
+	for _, a := range []Answer{AnswerNone, AnswerAccepted, AnswerDeclinedByAlert, AnswerDeclinedByClose, Answer(99)} {
+		w := a.String()
+		if w == "" || strings.ContainsAny(w, "\r\n") {
+			t.Errorf("answer %d is %q", a, w)
+		}
+		if other, dup := seen[w]; dup {
+			t.Errorf("answers %d and %d are both %q", a, other, w)
+		}
+		seen[w] = a
+	}
+	if AnswerNone != 0 {
+		t.Fatal("the zero answer is not no answer")
+	}
+	if Answer(99).String() != "unknown" || AnswerNone.String() != "no answer" || !strings.Contains(AnswerAccepted.String(), "accepted") {
+		t.Fatalf("words: %q %q %q", Answer(99), AnswerNone, AnswerAccepted)
+	}
+}
+
+func TestTheWordsOfEveryOfferInTheAuditRecordAreFixed(t *testing.T) {
+	// What the log says was offered is written out here, not read back from the
+	// table it describes, so a wrong description cannot go unnoticed.
+	want := map[string]string{
+		settings.TLSOffer10:     "TLS 1.0 alone, with every cipher suite for it",
+		settings.TLSOffer11:     "TLS 1.1 alone, with every cipher suite for it",
+		settings.TLSOffer12:     "TLS 1.2 alone, with every cipher suite for it",
+		settings.TLSOffer13:     "TLS 1.3 alone",
+		settings.TLSOfferRC4:    "TLS 1.0 to 1.2 with only the cipher suites that use RC4",
+		settings.TLSOffer3DES:   "TLS 1.0 to 1.2 with only the cipher suites that use Triple DES",
+		settings.TLSOfferRSAKex: "TLS 1.0 to 1.2 with only the cipher suites that use RSA key exchange",
+	}
+	for _, o := range offerSpecs() {
+		if o.what != want[o.name] {
+			t.Errorf("%s is described as %q, want %q", o.name, o.what, want[o.name])
+		}
+		delete(want, o.name)
+	}
+	if len(want) != 0 {
+		t.Errorf("no offer for %v", want)
+	}
+}

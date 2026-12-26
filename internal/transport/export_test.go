@@ -254,7 +254,11 @@ func (f *ProbeFixture) serve(address, banner, reply string) {
 // it accepts, the bytes clients send in all (see Received) and the bytes they
 // send after the handshake (see Application). With trust, the layer's roots
 // include that certificate, so a handshake verifies; without, it does not.
-func (f *ProbeFixture) ServeTLS(address string, trust bool) {
+func (f *ProbeFixture) ServeTLS(address string, trust bool) { f.ServeTLSWith(address, trust, nil) }
+
+// ServeTLSWith is ServeTLS with the server's TLS configuration changed by edit
+// before it starts, to set which versions and cipher suites the server accepts.
+func (f *ProbeFixture) ServeTLSWith(address string, trust bool, edit func(*tls.Config)) {
 	f.e.t.Helper()
 	ts := httptest.NewTLSServer(http.NotFoundHandler())
 	cert, leaf := ts.TLS.Certificates[0], ts.Certificate()
@@ -263,6 +267,9 @@ func (f *ProbeFixture) ServeTLS(address string, trust bool) {
 		f.e.roots.AddCert(leaf)
 	}
 	cfg := &tls.Config{Certificates: []tls.Certificate{cert}}
+	if edit != nil {
+		edit(cfg)
+	}
 	ln, err := (&net.ListenConfig{}).Listen(f.e.t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		f.e.t.Fatal(err)
