@@ -96,8 +96,10 @@ func TestOfTheTransportOnlyTheProberAndItsAnswersAreUsed(t *testing.T) {
 	// No Layer, no Check, no Client, no Sources: the package cannot build a
 	// prober, choose a tier or an approval, or make a request of its own. The
 	// Action names are the labels the audit log uses, read to count its records,
-	// and Binding is how a prober says which warrant and run it was bound to.
-	want := "ActionBanner,ActionGet,ActionHandshake,ActionResolve,Banner,Binding,ErrInvalidRequest,ErrNoConnection,ErrNoSuchHost,ErrRateLimited,ErrRefused,Handshake,HandshakeOptions,Page,Prober,Redirect,Resolution"
+	// and Binding is how a prober says which warrant and run it was bound to. The
+	// three answers are the ones a server gives an offer, and OfferResult is the
+	// answer that holds one.
+	want := "ActionBanner,ActionGet,ActionHandshake,ActionResolve,AnswerAccepted,AnswerDeclinedByAlert,AnswerDeclinedByClose,Banner,Binding,ErrInvalidRequest,ErrNoConnection,ErrNoSuchHost,ErrRateLimited,ErrRefused,Handshake,HandshakeOptions,OfferResult,Page,Prober,Redirect,Resolution"
 	if got := strings.Join(used(t, "transport"), ","); got != want {
 		t.Errorf("uses transport.{%s}, want transport.{%s}", got, want)
 	}
@@ -166,6 +168,9 @@ func TestTheProberInterfacesHoldTwoMethodsEachAndNothingThatSends(t *testing.T) 
 	if got := interfaceMethods(t, "WebProber"); got != "Page" {
 		t.Errorf("WebProber has methods %s: one way to ask for a front page, and no lookup, no banner and no handshake", got)
 	}
+	if got := interfaceMethods(t, "OfferProber"); got != "Offer" {
+		t.Errorf("OfferProber has methods %s: one way to put a named offer, and no lookup, no banner and no handshake of its own", got)
+	}
 }
 
 // callsTo returns where a method with this name is called, as "function" names,
@@ -232,6 +237,7 @@ func TestEachKindOfAskIsMadeInOnePlace(t *testing.T) {
 		"Banner":    "contact,readBanner",
 		"Handshake": "shakeHands",
 		"Page":      "fetchPage",
+		"Offer":     "putOffer",
 	} {
 		sites := callsTo(t, method)
 		got := funcs(sites)
@@ -257,7 +263,7 @@ func TestEveryAskIsForTheNameItWasGivenNotForAnAddress(t *testing.T) {
 	for _, c := range []struct {
 		method, fn string
 		args       int
-	}{{"Banner", "contact", 3}, {"Banner", "readBanner", 3}, {"Handshake", "shakeHands", 4}, {"Page", "fetchPage", 4}} {
+	}{{"Banner", "contact", 3}, {"Banner", "readBanner", 3}, {"Handshake", "shakeHands", 4}, {"Page", "fetchPage", 4}, {"Offer", "putOffer", 4}} {
 		var s *site
 		for _, x := range callsTo(t, c.method) {
 			if x.fn == c.fn {

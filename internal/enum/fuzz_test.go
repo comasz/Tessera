@@ -16,6 +16,7 @@ import (
 
 	"github.com/comasz/tessera/internal/authz"
 	"github.com/comasz/tessera/internal/discovery"
+	"github.com/comasz/tessera/internal/settings"
 	"github.com/comasz/tessera/internal/transport"
 )
 
@@ -376,6 +377,161 @@ func FuzzARunThatKeepsTheRecordContractAlwaysAgreesWithTheLog(f *testing.F) {
 		}
 		if err := authz.VerifyChain(e.sink.Records()); err != nil {
 			t.Fatal(err)
+		}
+	})
+}
+
+// FuzzAnOffersRunAsksOnlyAboutPlainNamesAndTheOpenSilentPortsOfAServiceResult
+// gives a service result an arbitrary name and arbitrary ports in arbitrary
+// states, with a server that spoke or did not. Whatever it is, the prober is
+// asked only for offers, only in the one spelling of a plain name, only on a port
+// that was open with a silent server, never twice for the same offer, and never
+// for a lookup, a banner, a handshake or a page.
+func FuzzAnOffersRunAsksOnlyAboutPlainNamesAndTheOpenSilentPortsOfAServiceResult(f *testing.F) {
+	for _, s := range []string{
+		"", "www.example.com", "WWW.Example.COM.", "example.com..", "192.0.2.7", "::ffff:192.0.2.7", "fe80::1%eth0",
+		"a b", "a/b", "x\x00y", "\u202e", "bad\xffbytes", "a.example.com:443", strings.Repeat("a", 300),
+	} {
+		f.Add(s, 443, 80, uint8(0), uint8(3))
+		f.Add(s, 0, 65536, uint8(5), uint8(1))
+		f.Add(s, 443, 443, uint8(2), uint8(7))
+	}
+	f.Fuzz(func(t *testing.T, name string, port1, port2 int, kinds, answers uint8) {
+		mk := func(port int, kind uint8) PortResult {
+			switch kind % 6 {
+			case 0:
+				return silentPort(port, true)
+			case 1:
+				return silentPort(port, false)
+			case 2:
+				return speakingPort(port, "SSH-2.0-x")
+			case 3:
+				return shutPort(port)
+			case 4:
+				return PortResult{Port: port, State: PortRefused, Why: "refused"}
+			}
+			return PortResult{Port: port, State: PortNotChecked, Why: whyNotReached}
+		}
+		svc := servicesOf(hostWith(name, mk(port1, kinds), mk(port2, kinds>>3)))
+		p := &fakeProber{offer: func(_ context.Context, _ string, port int, offer string) (*transport.OfferResult, error) {
+			switch answers % 5 {
+			case 0:
+				return reply(offer, port, transport.AnswerAccepted), nil
+			case 1:
+				return reply(offer, port, transport.AnswerDeclinedByAlert), nil
+			case 2:
+				return reply(offer, port, transport.AnswerDeclinedByClose), nil
+			case 3:
+				return nil, errNotTLS
+			}
+			return nil, errNoConnection
+		}}
+		cfg := offerCfg()
+		res, err := PutOffers(t.Context(), p, svc, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, ok := canonical(name)
+		asked := map[string]bool{}
+		for _, c := range p.all() {
+			key := fmt.Sprintf("%s:%d/%s", c.host, c.port, c.offer)
+			if !ok || c.host != want || c.kind != "offer" || asked[key] || !slices.Contains(cfg.Offers, c.offer) {
+				t.Fatalf("%q led to a %s call %s", name, c.kind, key)
+			}
+			asked[key] = true
+			silent := false
+			for i, port := range []int{port1, port2} {
+				kind := kinds
+				if i == 1 {
+					kind >>= 3
+				}
+				if port == c.port && (kind%6 == 0 || kind%6 == 1) && port >= 1 && port <= 65535 {
+					silent = true
+				}
+			}
+			if !silent {
+				t.Fatalf("an offer was put to port %d, which was not open with a silent server", c.port)
+			}
+		}
+		if res.Offers != len(p.all()) {
+			t.Fatalf("counted %d offers, the prober saw %d", res.Offers, len(p.all()))
+		}
+		for _, h := range res.Hosts {
+			if h.Name != want {
+				t.Fatalf("host %q for the name %q", h.Name, name)
+			}
+			for _, pr := range h.Ports {
+				if len(pr.Offers) != len(cfg.Offers) {
+					t.Fatalf("port %d holds %d offers, want %d", pr.Port, len(pr.Offers), len(cfg.Offers))
+				}
+				for i, o := range pr.Offers {
+					if o.Offer != cfg.Offers[i] || o.Why != plain(o.Why) || (o.State != OfferAccepted && (o.Version != "" || o.CipherSuite != "")) {
+						t.Fatalf("offer = %+v", o)
+					}
+				}
+			}
+		}
+		if !ok && res.Invalid != 1 {
+			t.Fatalf("%q: invalid %d", name, res.Invalid)
+		}
+	})
+}
+
+// FuzzWhatAServerAndATransportSayInAnOfferIsCleanAndBounded gives an offer an
+// arbitrary error, an arbitrary answer and arbitrary numbers for a version and a
+// suite. Whatever they are, the words kept are plain, bounded text; a version or
+// a suite is kept only for an accepted offer; and nothing but a real answer is
+// read as one.
+func FuzzWhatAServerAndATransportSayInAnOfferIsCleanAndBounded(f *testing.F) {
+	for _, s := range []string{"", "x", "line\r\nbreak", "\x00\x1b[2J", "\u202e", "bad\xffbytes", strings.Repeat("ab", 400)} {
+		f.Add(s, uint8(0), uint16(0x0303), uint16(0xc02f), uint8(0))
+		f.Add(s, uint8(2), uint16(0), uint16(0), uint8(3))
+		f.Add(s, uint8(9), uint16(0xffff), uint16(0xffff), uint8(7))
+	}
+	f.Fuzz(func(t *testing.T, text string, answer uint8, version, suite uint16, how uint8) {
+		var res *transport.OfferResult
+		var err error
+		switch how % 8 {
+		case 0:
+			res = &transport.OfferResult{Offer: "tls-1.2", Addr: docAddr, Port: 443, Answer: transport.Answer(answer), Version: version, CipherSuite: suite}
+		case 1:
+			err = errors.New(text)
+		case 2:
+			err = fmt.Errorf("%w: %s", transport.ErrNoConnection, text)
+		case 3:
+			err = refusal(errors.New(text))
+		case 4:
+			err = fmt.Errorf("%w: %s", transport.ErrRateLimited, text)
+		case 5:
+			err = fmt.Errorf("%w: %s", transport.ErrInvalidRequest, text)
+		case 6:
+			err = fmt.Errorf("%s: %w", text, transport.ErrNoSuchHost)
+		default:
+			res = &transport.OfferResult{Offer: text, Answer: transport.AnswerAccepted}
+		}
+		p := &fakeProber{offer: func(context.Context, string, int, string) (*transport.OfferResult, error) { return res, err }}
+		out, _ := PutOffers(t.Context(), p, tlsHosts([]int{443, 8443}, "a.example.com"), offerCfg(settings.TLSOffer12, settings.TLSOffer13))
+		for _, pr := range out.Hosts[0].Ports {
+			for _, o := range pr.Offers {
+				bad := o.Why != plain(o.Why) || len([]rune(o.Version)) > maxNameText+1 || len([]rune(o.CipherSuite)) > maxNameText+1 ||
+					o.Version != plainN(o.Version, maxNameText) || o.CipherSuite != plainN(o.CipherSuite, maxNameText)
+				switch o.State {
+				case OfferAccepted:
+					bad = bad || o.Version == "" || o.CipherSuite == "" || !o.Addr.IsValid() || o.Why != ""
+				case OfferDeclinedByAlert, OfferDeclinedByClose:
+					bad = bad || o.Version != "" || o.CipherSuite != "" || !o.Addr.IsValid() || o.Why != ""
+				case OfferNoAnswer, OfferRefused, OfferFailed, OfferNotChecked:
+					bad = bad || o.Version != "" || o.CipherSuite != "" || o.Addr.IsValid() || o.Why == ""
+				default:
+					bad = true
+				}
+				if bad {
+					t.Fatalf("offer = %+v for %d/%q", o, how, text)
+				}
+			}
+		}
+		if res != nil && res.Answer != transport.AnswerAccepted && res.Answer != transport.AnswerDeclinedByAlert && res.Answer != transport.AnswerDeclinedByClose && out.Count(OfferFailed) == 0 {
+			t.Fatalf("answer %d was read as an answer", res.Answer)
 		}
 	})
 }
