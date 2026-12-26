@@ -280,7 +280,7 @@ func TestAnOfferToAPortNothingAcceptsOnEndsThatPortAndNotTheName(t *testing.T) {
 	res := putOffers(t, p, tlsHosts([]int{443, 8443}, "a.example.com"), offerCfg(settings.TLSOffer12, settings.TLSOffer13))
 	h := offersHost(t, res, "a.example.com")
 	first := offersPort(t, h, 443)
-	if first.Offers[0].State != OfferNoAnswer || !strings.Contains(first.Offers[0].Why, "nothing accepted a connection") {
+	if first.Offers[0].State != OfferNoAnswer || !strings.HasPrefix(first.Offers[0].Why, "nothing accepted a connection") {
 		t.Errorf("443 first offer = %+v", first.Offers[0])
 	}
 	if o := first.Offers[1]; o.State != OfferNotChecked || !strings.Contains(o.Why, "ended at offer tls-1.2") {
@@ -298,6 +298,13 @@ func TestAnOfferToAPortNothingAcceptsOnEndsThatPortAndNotTheName(t *testing.T) {
 
 func TestASilentPortThatWasNotSeenToBeTLSIsAskedOneOfferAndThenOnlyIfItAnsweredLikeATLSServer(t *testing.T) {
 	boom := errors.New("the server did not complete a TLS handshake: tls: first record does not look like a TLS handshake")
+	// How the words of the offer that was put start. The words about the port being
+	// left alone are on the offers that were not put, not on the one that was.
+	firstWhy := map[string]string{
+		"it is not TLS":                      "the server did not answer this offer",
+		"it said nothing before the timeout": "the server did not answer this offer",
+		"nothing accepted a connection":      "nothing accepted a connection",
+	}
 	for _, c := range []struct {
 		name     string
 		first    func(offer string, port int) (*transport.OfferResult, error)
@@ -338,6 +345,9 @@ func TestASilentPortThatWasNotSeenToBeTLSIsAskedOneOfferAndThenOnlyIfItAnsweredL
 			}
 			if len(p.all()) != 1 {
 				t.Fatalf("asked %d times, want one offer and no more", len(p.all()))
+			}
+			if got, want := pr.Offers[0].Why, firstWhy[c.name]; !strings.HasPrefix(got, want) || (want == "" && got != "") {
+				t.Errorf("the offer that was put says %q, want words starting %q", got, want)
 			}
 			for _, o := range pr.Offers[1:] {
 				if o.State != OfferNotChecked || !strings.Contains(o.Why, c.sayingIn) || !strings.Contains(o.Why, settings.TLSOffer10) {
@@ -382,8 +392,16 @@ func TestOnlyOpenPortsWhoseServerStayedSilentAreAskedAbout(t *testing.T) {
 	bare := PortResult{Port: 2222, State: PortOpen}
 	cutOnly := speakingPort(2525, "")
 	cutOnly.Service.BannerCut = true
+	// Results no step of this package makes, which a record read back or a caller
+	// could hold, and which still must not draw an offer: a port that is not open
+	// with a silent service attached, a server that sent a line break and nothing
+	// printable (bytes, but no banner text), and text with no bytes behind it.
+	notOpenButSilent := PortResult{Port: 8444, State: PortRefused, Why: "refused", Service: &Service{}}
+	blankGreeting := PortResult{Port: 2626, State: PortOpen, Service: &Service{BannerBytes: 1}}
+	textWithoutBytes := PortResult{Port: 2727, State: PortOpen, Service: &Service{Banner: "x"}}
 	svc := servicesOf(hostWith("a.example.com",
 		speakingPort(22, "SSH-2.0-x"), shutPort(25), silentPort(443, true), notChecked, refused, failed, bare, silentPort(993, false), cutOnly,
+		notOpenButSilent, blankGreeting, textWithoutBytes,
 		speakingPort(21, ""), // a banner of no bytes and no text is a silent server
 	))
 	// The last is open and silent, so it is asked, as is 443 and 993; the one that
@@ -514,12 +532,12 @@ func TestARefusalAboutOneNameEndsThatNameAndTheOffersRunGoesOn(t *testing.T) {
 			if got := b.Ports[0].Offers[0]; got.State != OfferRefused || !strings.Contains(got.Why, "refused") {
 				t.Fatalf("b:443 first = %+v", got)
 			}
-			if got := b.Ports[0].Offers[1]; got.State != OfferNotChecked || !strings.Contains(got.Why, "ended at") {
-				t.Errorf("b:443 second = %+v", got)
+			if got := b.Ports[0].Offers[1]; got.State != OfferNotChecked || !strings.Contains(got.Why, "ended at port 443") || !strings.Contains(got.Why, "refused") {
+				t.Errorf("b:443 second = %+v: it should say the check of the name ended and why", got)
 			}
 			for _, o := range b.Ports[1].Offers {
-				if o.State != OfferNotChecked || !strings.Contains(o.Why, "ended at port 443") {
-					t.Errorf("b:8443 = %+v: the ports after a refusal about the name are not asked", o)
+				if o.State != OfferNotChecked || !strings.Contains(o.Why, "ended at port 443") || !strings.Contains(o.Why, "refused") {
+					t.Errorf("b:8443 = %+v: the ports after a refusal about the name are not asked, and say why", o)
 				}
 			}
 			for _, n := range []string{"a.example.com", "c.example.com"} {
@@ -568,8 +586,8 @@ func TestARefusalAboutTheWholeRunStopsItAndSaysSoOnEveryOfferNotReached(t *testi
 			}
 			for _, n := range []string{"c.example.com", "d.example.com"} {
 				for _, o := range offersHost(t, res, n).Ports[0].Offers {
-					if o.State != OfferNotChecked || !strings.Contains(o.Why, "stopped") {
-						t.Errorf("%s: %+v, not reached, and should say the run stopped", n, o)
+					if o.State != OfferNotChecked || !strings.Contains(o.Why, "stopped") || !strings.Contains(o.Why, "refused") {
+						t.Errorf("%s: %+v, not reached, and should say the run stopped and why", n, o)
 					}
 				}
 			}
@@ -602,6 +620,9 @@ func TestTheRateLimitABadRequestAndAVanishedNameEndTheNameButNotTheOffersRun(t *
 			b := offersHost(t, res, "b.example.com")
 			if got := b.Ports[0].Offers[0]; got.State != OfferFailed || got.Why == "" {
 				t.Errorf("b:443 = %+v", got)
+			}
+			if got := b.Ports[0].Offers[0]; name == "a vanished name" && got.Why != "the name has no address now" {
+				t.Errorf("b:443 says %q, want the words for a name that has no address", got.Why)
 			}
 			if got := b.Ports[1].Offers[0]; got.State != OfferNotChecked || !strings.Contains(got.Why, "ended at port 443") {
 				t.Errorf("b:8443 = %+v", got)
@@ -700,6 +721,77 @@ func TestACancelDuringAnOfferLeavesItNotCheckedAndEndsTheName(t *testing.T) {
 	}
 	if len(p.all()) != 1 {
 		t.Errorf("asked %d times after the end", len(p.all()))
+	}
+}
+
+func TestWhatEndedAPortBeforeTheRunWasStoppedIsNotRewrittenAsTheRunStopping(t *testing.T) {
+	// The words on an offer say why it was not put. A port that nothing accepted a
+	// connection on said so; a later end of the run does not take that away.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p := &fakeProber{offer: func(ctx context.Context, _ string, port int, _ string) (*transport.OfferResult, error) {
+		if port == 443 {
+			return nil, errNoConnection
+		}
+		cancel()
+		return nil, ctx.Err()
+	}}
+	res, err := PutOffers(ctx, p, tlsHosts([]int{443, 8443, 9443}, "a.example.com"), offerCfg(settings.TLSOffer12, settings.TLSOffer13))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	h := res.Hosts[0]
+	if o := h.Ports[0].Offers[1]; o.State != OfferNotChecked || !strings.Contains(o.Why, "ended at offer tls-1.2") {
+		t.Errorf("443 second offer = %+v: it was left because nothing accepted, and keeps saying so", o)
+	}
+	for _, pr := range h.Ports[1:] {
+		for _, o := range pr.Offers {
+			if o.State != OfferNotChecked || !strings.Contains(o.Why, "stopped") {
+				t.Errorf("port %d offer = %+v, want not checked and the run stopped", pr.Port, o)
+			}
+		}
+	}
+}
+
+func TestTheWordsThatEndANameQuoteTheOfferThatEndedItAndNotTheFirstOnThePort(t *testing.T) {
+	p := &fakeProber{offer: func(_ context.Context, _ string, port int, offer string) (*transport.OfferResult, error) {
+		if offer == settings.TLSOffer13 {
+			return nil, refusal(authz.ErrOutOfScope)
+		}
+		return reply(offer, port, transport.AnswerAccepted), nil
+	}}
+	res := putOffers(t, p, tlsHosts([]int{443, 8443}, "a.example.com"), offerCfg(settings.TLSOffer12, settings.TLSOffer13))
+	h := res.Hosts[0]
+	if o := h.Ports[0].Offers[1]; o.State != OfferRefused {
+		t.Fatalf("443 second offer = %+v", o)
+	}
+	for _, o := range h.Ports[1].Offers {
+		if o.State != OfferNotChecked || !strings.Contains(o.Why, "ended at port 443") || !strings.Contains(o.Why, "refused") {
+			t.Errorf("8443 offer = %+v: it should quote the refusal that ended the name, which was the second offer of 443", o)
+		}
+	}
+}
+
+func TestACancelBetweenTwoOffersOnOnePortStopsTheSecondAndKeepsTheFirst(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p := &fakeProber{offer: func(_ context.Context, _ string, port int, offer string) (*transport.OfferResult, error) {
+		cancel() // the first offer is answered, and the run is ended right after
+		return reply(offer, port, transport.AnswerAccepted), nil
+	}}
+	res, err := PutOffers(ctx, p, tlsHosts([]int{443, 8443}, "a.example.com"), offerCfg(settings.TLSOffer12, settings.TLSOffer13))
+	if !errors.Is(err, context.Canceled) || len(p.all()) != 1 {
+		t.Fatalf("err = %v, asked %d times, want the context's error and one offer", err, len(p.all()))
+	}
+	h := res.Hosts[0]
+	if h.Ports[0].Offers[0].State != OfferAccepted || h.CheckedAt.IsZero() {
+		t.Errorf("what was answered before the end stays: %+v", h.Ports[0].Offers[0])
+	}
+	if o := h.Ports[0].Offers[1]; o.State != OfferNotChecked || o.Why != "the run was stopped before this offer was reached" {
+		t.Errorf("second offer = %+v", o)
+	}
+	if o := h.Ports[1].Offers[0]; o.State != OfferNotChecked || o.Why != "the run was stopped before this offer was reached" {
+		t.Errorf("next port = %+v", o)
 	}
 }
 

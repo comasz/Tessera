@@ -180,9 +180,9 @@ func (c OfferConfig) validate() error {
 		return errors.New("enum: the run needs a limit on how many names it checks at once (enum.concurrency)")
 	case len(c.Offers) < 1:
 		return errors.New("enum: no TLS offer is listed (tcp.tls_offers), which turns the offers run off")
-	case len(c.Offers) > len(settings.KnownTLSOffers()):
-		return fmt.Errorf("enum: a run puts at most %d offers on a port (tcp.tls_offers), not %d", len(settings.KnownTLSOffers()), len(c.Offers))
 	}
+	// Every offer is a known one and none is listed twice, so a run puts at most as
+	// many offers on a port as there are kinds of offer.
 	seen := map[string]bool{}
 	for _, o := range c.Offers {
 		switch {
@@ -379,9 +379,10 @@ const (
 	// reachNone means the next offer on the port is still a fair question.
 	reachNone reach = iota
 	// reachPort means the rest of the port's offers would be the same question
-	// about the same port.
+	// about the same port. The next port of the name is still a fair question.
 	reachPort
-	// reachName means the rest of the name would be.
+	// reachName means the rest of the name would be the same question about the
+	// same name.
 	reachName
 )
 
@@ -420,17 +421,15 @@ func (o *offerer) putHost(ctx context.Context, t offerTarget) HostOffers {
 	h := o.unreached(t)
 	reached := false
 	for i, p := range t.ports {
-		if ctx.Err() != nil {
-			// The ports left are as unreached as those of a name never started: the
-			// end of the run says so on every offer of them.
-			break
-		}
-		pr, r := o.putPort(ctx, t.Name, p)
+		// The end of the run is seen by putPort before each offer, so the ports left
+		// are as unreached as those of a name never started: the end of the run says
+		// so on every offer of them.
+		pr, nameEnds := o.putPort(ctx, t.Name, p)
 		h.Ports[i] = pr
 		for _, res := range pr.Offers {
 			reached = reached || res.State != OfferNotChecked
 		}
-		if r == reachName {
+		if nameEnds {
 			// The offers left on this port and the ports after it would be the same
 			// question about the same name.
 			why := plain(fmt.Sprintf("the check of this name ended at port %d: %s", p.port, endedBecause(pr)))
@@ -465,8 +464,8 @@ func endedBecause(pr PortOffers) string {
 }
 
 // putPort puts the offers on one port, one after another, in order. The second
-// result says how far the end of the check reaches.
-func (o *offerer) putPort(ctx context.Context, name string, p offerPort) (PortOffers, reach) {
+// result says that the check of the whole name ends here, and not only that of the port.
+func (o *offerer) putPort(ctx context.Context, name string, p offerPort) (PortOffers, bool) {
 	pr := o.unreachedPort(p)
 	confirmed := p.tlsSeen
 	for i, offer := range o.cfg.Offers {
@@ -477,7 +476,7 @@ func (o *offerer) putPort(ctx context.Context, name string, p offerPort) (PortOf
 		res, r := o.putOne(ctx, name, p.port, offer)
 		pr.Offers[i] = res
 		if r == reachName {
-			return pr, reachName
+			return pr, true
 		}
 		if res.State == OfferAccepted || res.State == OfferDeclinedByAlert {
 			// A completed handshake and a TLS alert are both a TLS server speaking.
@@ -497,9 +496,9 @@ func (o *offerer) putPort(ctx context.Context, name string, p offerPort) (PortOf
 		for j := i + 1; j < len(pr.Offers); j++ {
 			pr.Offers[j].Why = plain(why)
 		}
-		return pr, reachPort
+		return pr, false
 	}
-	return pr, reachNone
+	return pr, false
 }
 
 // putOne puts one offer and turns what came back into a result.
