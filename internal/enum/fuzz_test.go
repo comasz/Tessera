@@ -350,9 +350,17 @@ func FuzzARunThatKeepsTheRecordContractAlwaysAgreesWithTheLog(f *testing.F) {
 			return pg, nil
 		}
 
+		e.p.offer = func(_ context.Context, _ string, port int, offer string) (*transport.OfferResult, error) {
+			if err := pick(next(), func() error { return nil }); err != nil {
+				return nil, err
+			}
+			return reply(offer, port, transport.AnswerDeclinedByAlert), nil
+		}
+
 		cfg := runCfg()
+		cfg.TLS = offerCfg(settings.TLSOffer10, settings.TLSOffer12, settings.TLSOffer13)
 		w := int(workers%3) + 1
-		cfg.Liveness.Concurrency, cfg.Services.Concurrency, cfg.Web.Concurrency = w, w, w
+		cfg.Liveness.Concurrency, cfg.Services.Concurrency, cfg.Web.Concurrency, cfg.TLS.Concurrency = w, w, w, w
 		run, err := e.enumerate(t.Context(), planOf(list...), cfg)
 		if errors.Is(err, ErrAuditMismatch) || !run.Consistent() {
 			t.Fatalf("outcomes %v over %d names and %d workers: the log and the run disagree: %v (%v)", outcomes, len(list), w, err, run.AuditProblems())
@@ -360,7 +368,7 @@ func FuzzARunThatKeepsTheRecordContractAlwaysAgreesWithTheLog(f *testing.F) {
 		if got := len(e.sink.Records()); run.Records != got || run.Unattributed != 0 {
 			t.Fatalf("the run says %d records (%d unattributed), the log holds %d", run.Records, run.Unattributed, got)
 		}
-		steps := []StepInfo{run.Liveness.StepInfo, run.Services.StepInfo, run.Web.StepInfo}
+		steps := []StepInfo{run.Liveness.StepInfo, run.Services.StepInfo, run.Web.StepInfo, run.TLS.StepInfo}
 		ended := false
 		for _, s := range steps {
 			switch {

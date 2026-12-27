@@ -60,6 +60,10 @@ func (p *prober) Page(context.Context, string, int, bool) (*transport.Page, erro
 	return nil, errors.New("not used by this run")
 }
 
+func (p *prober) Offer(context.Context, string, int, string) (*transport.OfferResult, error) {
+	return nil, errors.New("not used by this run")
+}
+
 // aRun is a finished run of the liveness step alone, under these ids, begun at
 // the given time, over n names of which the first is live.
 func aRun(t testing.TB, warrantID, runID string, at time.Time, n int) enum.Run {

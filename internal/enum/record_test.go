@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,9 @@ import (
 // richRun is a run in which every kind of thing a step can find happened, made by
 // Enumerate over a fake prober that writes a real audit log: so the record is the
 // one the run really keeps, with nothing filled in by hand.
+//
+// The offers step puts four offers on the two silent ports a service run completed
+// a handshake on (a and self); see richOffers for what they answer.
 //
 // The names, in the order of the plan:
 //
@@ -97,9 +101,11 @@ func richRun(t testing.TB) Run {
 		{Name: "blocked.example.com", Origin: OriginDiscovered, Sources: []discovery.Source{discovery.SourceCT}},
 		{Name: "self.example.com", Origin: OriginDiscovered, Sources: []discovery.Source{discovery.SourcePassiveDNS}},
 	}, NotInScope: 3, Invalid: 1}
+	e.p.offer = richOffers
 	cfg := runCfg()
 	cfg.Services = serviceCfg(443)
-	cfg.Liveness.Concurrency, cfg.Services.Concurrency, cfg.Web.Concurrency = 3, 3, 3
+	cfg.TLS = offerCfg(settings.TLSOffer10, settings.TLSOffer11, settings.TLSOffer12, settings.TLSOfferRC4)
+	cfg.Liveness.Concurrency, cfg.Services.Concurrency, cfg.Web.Concurrency, cfg.TLS.Concurrency = 3, 3, 3, 3
 	run, err := e.enumerate(t.Context(), plan, cfg)
 	if err != nil {
 		t.Fatalf("the run that the tests start from failed: %v", err)
@@ -115,16 +121,124 @@ func richRun(t testing.TB) Run {
 	if n := len(run.Services.Result.Hosts); n != 4 || len(run.Web.Result.Hosts) != 4 {
 		t.Fatalf("the fixture run has %d service and %d web hosts, want 4 of each", n, len(run.Web.Result.Hosts))
 	}
+	var offers []string
+	for _, h := range run.TLS.Result.Hosts {
+		for _, p := range h.Ports {
+			for _, o := range p.Offers {
+				offers = append(offers, h.Name+"/"+o.Offer+"="+string(o.State))
+			}
+		}
+	}
+	if got, want := strings.Join(offers, " "), "a.example.com/tls-1.0=accepted a.example.com/tls-1.1=declined-alert a.example.com/tls-1.2=accepted a.example.com/suites-rc4=declined-closed "+
+		"self.example.com/tls-1.0=declined-alert self.example.com/tls-1.1=failed self.example.com/tls-1.2=accepted self.example.com/suites-rc4=no-answer"; got != want {
+		t.Fatalf("the fixture run's offers changed:\n got %s\nwant %s", got, want)
+	}
+	return run
+}
+
+// richOffers is what the servers of richRun answer to an offer. Both silent ports
+// took a handshake before, so each is asked every offer.
+func richOffers(_ context.Context, host string, port int, offer string) (*transport.OfferResult, error) {
+	switch host + "/" + offer {
+	case "a.example.com/tls-1.0", "a.example.com/tls-1.2", "self.example.com/tls-1.2":
+		return reply(offer, port, transport.AnswerAccepted), nil
+	case "a.example.com/suites-rc4":
+		return reply(offer, port, transport.AnswerDeclinedByClose), nil
+	case "self.example.com/tls-1.1":
+		return nil, errors.New("the handshake did not finish in time")
+	case "self.example.com/suites-rc4":
+		return nil, errNoConnection
+	}
+	return reply(offer, port, transport.AnswerDeclinedByAlert), nil
+}
+
+// offersRun is a run built to show every way the offers step can end, over four
+// names with two service ports each (443 and 8443):
+//
+//	a.example.com  TLS seen on 443, and a refusal on the second offer ends the name,
+//	               so the offers of 8443 are all not checked
+//	b.example.com  silent without TLS on 443: the first offer is answered by an alert,
+//	               which shows a TLS server, so every offer is put; 8443 refuses
+//	               connections
+//	c.example.com  silent without TLS on 443: the first offer is not answered like a
+//	               TLS server, so the other offers are not put; on 8443 the first
+//	               offer finds no server, and the rest are not put
+//	d.example.com  TLS seen on both ports, every offer accepted or declined
+func offersRun(t testing.TB) Run {
+	t.Helper()
+	e := newRunEnv(t)
+	e.p.banner = func(_ context.Context, host string, port int) (*transport.Banner, error) {
+		p := uint16(port) //nolint:gosec // test ports are small
+		if host == "b.example.com" && port == 8443 {
+			return nil, errConnRefused
+		}
+		return &transport.Banner{Addr: docAddr, Port: p}, nil
+	}
+	e.p.handshake = func(ctx context.Context, host string, port int) (*transport.Handshake, error) {
+		if host == "a.example.com" || host == "d.example.com" {
+			return tlsServer(testCert(host, host), nil)(ctx, host, port)
+		}
+		return nil, errNotTLS
+	}
+	e.p.page = func(context.Context, string, int, bool) (*transport.Page, error) { return nil, errNoConnection }
+	e.p.offer = func(_ context.Context, host string, port int, offer string) (*transport.OfferResult, error) {
+		switch {
+		case host == "a.example.com" && port == 443 && offer == settings.TLSOffer11:
+			return nil, refusal(authz.ErrOutOfScope)
+		case host == "c.example.com" && port == 443:
+			return nil, errors.New("the server closed the connection before it answered")
+		case host == "c.example.com":
+			return nil, errNoConnection
+		case host == "b.example.com":
+			return reply(offer, port, transport.AnswerDeclinedByAlert), nil
+		case host == "d.example.com" && offer == settings.TLSOffer10:
+			return reply(offer, port, transport.AnswerAccepted), nil
+		}
+		return reply(offer, port, transport.AnswerDeclinedByClose), nil
+	}
+	plan := planOf("a.example.com", "b.example.com", "c.example.com", "d.example.com")
+	cfg := runCfg()
+	cfg.Services = serviceCfg(443, 8443)
+	cfg.Web.Endpoints = nil
+	cfg.TLS = offerCfg(settings.TLSOffer10, settings.TLSOffer11, settings.TLSOffer12)
+	run, err := e.enumerate(t.Context(), plan, cfg)
+	if err != nil {
+		t.Fatalf("the run that the tests start from failed: %v", err)
+	}
+	// Guard the fixture: the tests index into it.
+	var got []string
+	for _, h := range run.TLS.Result.Hosts {
+		for _, p := range h.Ports {
+			var st []string
+			for _, o := range p.Offers {
+				st = append(st, string(o.State))
+			}
+			got = append(got, h.Name+":"+strconv.Itoa(p.Port)+"="+strings.Join(st, ","))
+		}
+	}
+	want := "a.example.com:443=declined-closed,refused,not-checked a.example.com:8443=not-checked,not-checked,not-checked " +
+		"b.example.com:443=declined-alert,declined-alert,declined-alert " +
+		"c.example.com:443=failed,not-checked,not-checked c.example.com:8443=no-answer,not-checked,not-checked " +
+		"d.example.com:443=accepted,declined-closed,declined-closed d.example.com:8443=accepted,declined-closed,declined-closed"
+	if strings.Join(got, " ") != want {
+		t.Fatalf("the offers fixture changed:\n got %s\nwant %s", strings.Join(got, " "), want)
+	}
 	return run
 }
 
 // stoppedRun is a run cut short in the service step by the end of its context.
 func stoppedRun(t testing.TB, step string) Run {
 	t.Helper()
-	e := newRunEnv(t).aSite()
+	e := newRunEnv(t).aTLSSite()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	switch step {
+	case "tls":
+		e.p.enter = func(c call) {
+			if c.kind == "offer" && c.offer == settings.TLSOffer12 {
+				cancel()
+			}
+		}
 	case "liveness":
 		e.p.enter = func(c call) {
 			if c.kind == "banner" {
@@ -138,11 +252,11 @@ func stoppedRun(t testing.TB, step string) Run {
 			}
 		}
 	}
-	cfg := runCfg()
+	cfg := tlsRunCfg()
 	// A second port, so that the step still has something left to reach when the
 	// context ends during the handshake on the first.
 	cfg.Services = serviceCfg(443, 22)
-	run, err := e.enumerate(ctx, planOf("a.example.com", "b.example.com"), cfg)
+	run, err := e.enumerate(ctx, planOf("a.example.com", "b.example.com", "c.example.com"), cfg)
 	if err == nil || run.State != RunCancelled {
 		t.Fatalf("the run was not cancelled: state %s, error %v", run.State, err)
 	}
@@ -164,6 +278,8 @@ func TestARunIsKeptAndReadBackExactly(t *testing.T) {
 		"a rich run":                     richRun(t),
 		"a run cut short in liveness":    stoppedRun(t, "liveness"),
 		"a run cut short in the service": stoppedRun(t, "services"),
+		"a run cut short in the offers":  stoppedRun(t, "tls"),
+		"a run with every offer state":   offersRun(t),
 	} {
 		b := encoded(t, run)
 		back, err := DecodeRun(b)
@@ -371,6 +487,7 @@ func TestTheSizeOfEveryListIsBoundedBeforeAnythingIsDecoded(t *testing.T) {
 		"sources":   {`"sources":["`, `"sources":` + list(maxSources+1, `"passive-dns"`) + `,"x":["`},
 		"problems":  {`"problems":null`, `"problems":` + list(maxProblems+1, `"x"`)},
 		"endpoints": {`"endpoints":[{`, `"endpoints":` + list(c.WebPorts+1, "{}") + `,"x":[{`},
+		"offers":    {`"offers":[{"offer":"tls-1.0"`, `"offers":` + list(len(settings.KnownTLSOffers())+1, "{}") + `,"x":[{"offer":"tls-1.0"`},
 	} {
 		if !strings.Contains(good, tc.from) {
 			t.Errorf("%s: the sample has no %q", name, tc.from)
@@ -663,5 +780,108 @@ func TestTheListOfDisagreementsIsCutExactlyAtTheLimitAndSaysHowManyWereLeftOut(t
 		if tc.lastWord == "" && tc.listed > 0 && strings.Contains(ac.Problems[len(ac.Problems)-1], "more disagreements") {
 			t.Errorf("%d foreign actions: a list that fits was cut", tc.foreign)
 		}
+	}
+}
+
+func TestAnAcceptedOfferMayOnlyReportWhatItsOfferHolds(t *testing.T) {
+	// Each offer, with the versions and the suites a server that accepts it can have
+	// chosen, and some it cannot. The words are the standard names of what the tls
+	// package negotiates, written out here so that a record is judged by what it says.
+	const (
+		cbc    = "TLS_RSA_WITH_AES_128_CBC_SHA"
+		gcm    = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+		rc4    = "TLS_ECDHE_RSA_WITH_RC4_128_SHA"
+		rc4rsa = "TLS_RSA_WITH_RC4_128_SHA"
+		des    = "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA"
+		desrsa = "TLS_RSA_WITH_3DES_EDE_CBC_SHA"
+		rsaGCM = "TLS_RSA_WITH_AES_256_GCM_SHA384"
+		aes13  = "TLS_AES_128_GCM_SHA256"
+		chacha = "TLS_CHACHA20_POLY1305_SHA256"
+	)
+	for _, tc := range []struct {
+		offer, version, suite string
+		fits                  bool
+	}{
+		{settings.TLSOffer10, "TLS 1.0", cbc, true},
+		{settings.TLSOffer10, "TLS 1.0", rc4, true},
+		{settings.TLSOffer10, "TLS 1.1", cbc, false},
+		{settings.TLSOffer10, "TLS 1.0", aes13, false},
+		{settings.TLSOffer11, "TLS 1.1", cbc, true},
+		{settings.TLSOffer11, "TLS 1.0", cbc, false},
+		{settings.TLSOffer12, "TLS 1.2", gcm, true},
+		{settings.TLSOffer12, "TLS 1.2", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", true},
+		{settings.TLSOffer12, "TLS 1.3", gcm, false},
+		{settings.TLSOffer12, "TLS 1.2", chacha, false},
+		{settings.TLSOffer12, "TLS 1.2", "0xBEEF", false},
+		{settings.TLSOffer12, "TLS 1.2", "", false},
+		{settings.TLSOffer13, "TLS 1.3", aes13, true},
+		{settings.TLSOffer13, "TLS 1.3", "TLS_AES_256_GCM_SHA384", true},
+		{settings.TLSOffer13, "TLS 1.3", chacha, true},
+		{settings.TLSOffer13, "TLS 1.3", gcm, false},
+		{settings.TLSOffer13, "TLS 1.2", aes13, false},
+		{settings.TLSOfferRC4, "TLS 1.0", rc4, true},
+		{settings.TLSOfferRC4, "TLS 1.1", rc4rsa, true},
+		{settings.TLSOfferRC4, "TLS 1.2", "TLS_ECDHE_ECDSA_WITH_RC4_128_SHA", true},
+		{settings.TLSOfferRC4, "TLS 1.2", cbc, false},
+		{settings.TLSOfferRC4, "TLS 1.3", rc4, false},
+		{settings.TLSOffer3DES, "TLS 1.2", des, true},
+		{settings.TLSOffer3DES, "TLS 1.0", desrsa, true},
+		{settings.TLSOffer3DES, "TLS 1.2", rc4, false},
+		{settings.TLSOfferRSAKex, "TLS 1.2", rsaGCM, true},
+		{settings.TLSOfferRSAKex, "TLS 1.0", cbc, true},
+		{settings.TLSOfferRSAKex, "TLS 1.2", gcm, false},
+		{settings.TLSOfferRSAKex, "TLS 1.2", rc4rsa, true},
+		{settings.TLSOfferRSAKex, "TLS 1.3", rsaGCM, false},
+	} {
+		v := &recordCheck{c: settings.EnumCeilings()}
+		v.offerResult("offer", OfferResult{Offer: tc.offer, State: OfferAccepted, Addr: docAddr, Version: tc.version, CipherSuite: tc.suite})
+		if tc.fits != v.ok() {
+			t.Errorf("%s accepted at %q with %q: refused = %v, want refused = %v (%v)", tc.offer, tc.version, tc.suite, !v.ok(), !tc.fits, v.err)
+		}
+	}
+	// Every offer the settings know is in both tables, so none is left to be judged
+	// by a default.
+	for _, o := range settings.KnownTLSOffers() {
+		if len(versionsOf[o]) == 0 {
+			t.Errorf("no versions are listed for the offer %s", o)
+		}
+	}
+	if len(versionsOf) != len(settings.KnownTLSOffers()) {
+		t.Errorf("%d offers have versions listed, the settings know %d", len(versionsOf), len(settings.KnownTLSOffers()))
+	}
+}
+
+func TestARecordThatLacksTheOffersStepIsNotARecordAnyMore(t *testing.T) {
+	// Records are read in the one form they are written, and a record written before
+	// the offers step was part of a run has no tls part: it is refused, not filled in.
+	var parts map[string]json.RawMessage
+	if err := json.Unmarshal(encoded(t, richRun(t)), &parts); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := parts["tls"]; !ok {
+		t.Fatal("a record has no tls part")
+	}
+	delete(parts, "tls")
+	old, err := json.Marshal(parts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeRun(old); !errors.Is(err, ErrBadRecord) {
+		t.Errorf("a record with no tls part: got %v, want ErrBadRecord", err)
+	}
+}
+
+func TestTheOffersOfARunKeepOnlyWordsAndNumbersThisPackageWrote(t *testing.T) {
+	// What the offers step keeps of a server is a version and a cipher suite, in words
+	// made from numbers, and the reasons it wrote itself.
+	b := string(encoded(t, offersRun(t)))
+	for _, s := range []string{`"version":"TLS 1.0"`, `"cipher_suite":"TLS_RSA_WITH_AES_128_CBC_SHA"`, `"state":"declined-closed"`, `"state":"refused"`,
+		`"state":"not-checked"`, `"state":"no-answer"`, `"state":"failed"`, `"tls_seen":true`, `"tls_seen":false`} {
+		if !strings.Contains(b, s) {
+			t.Errorf("the record lacks %s", s)
+		}
+	}
+	if strings.Contains(b, backslash) {
+		t.Error("the record holds an escape: text that was not cleaned reached it")
 	}
 }

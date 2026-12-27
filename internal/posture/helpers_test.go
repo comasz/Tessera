@@ -117,6 +117,8 @@ func sampleRun(t testing.TB) enum.Run {
 	run := enum.Run{
 		ID: "run-1", WarrantID: "w-1", Tier: authz.TierActiveSafe, StartedAt: at(0), EndedAt: at(6), State: enum.RunComplete,
 		Liveness: live, Services: svc, Web: web, Records: 21,
+		// The offers step is off in this fixture; the tests that read it build their own.
+		TLS: enum.Step[enum.OffersResult]{StepInfo: enum.StepInfo{Name: enum.StepTLS, State: enum.StepOff, Why: "turned off in the settings: its list of offers is empty (tcp.tls_offers)"}},
 	}
 	if err := run.Validate(); err != nil {
 		t.Fatalf("the fixture run is not valid: %v", err)

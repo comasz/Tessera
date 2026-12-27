@@ -14,15 +14,16 @@ import (
 	"github.com/comasz/tessera/internal/transport"
 )
 
-// doors is what the three steps may ask of the network between them: a name
-// lookup, a banner read, a TLS handshake and a front page.
+// doors is what the four steps may ask of the network between them: a name
+// lookup, a banner read, a TLS handshake, a front page and a TLS offer.
 type doors interface {
 	Prober
 	ServiceProber
 	WebProber
+	OfferProber
 }
 
-// RunProber is what a whole run is handed: the four doors the steps use, and a
+// RunProber is what a whole run is handed: the five doors the steps use, and a
 // way to read which warrant, run and tier the prober was bound to. *transport.Prober
 // is the real one. Each step still sees only its own interface, so a step can
 // ask for what it needs and nothing else; the union exists so one prober, bound
@@ -53,6 +54,7 @@ const (
 	StepLiveness StepName = "liveness"
 	StepServices StepName = "services"
 	StepWeb      StepName = "web"
+	StepTLS      StepName = "tls"
 )
 
 // StepState says how far a step got.
@@ -69,8 +71,8 @@ const (
 	// StepNotRun means the step never began, because an earlier step had ended the
 	// run.
 	StepNotRun StepState = "not-run"
-	// StepOff means the settings turn the step off: its port list is empty. Nothing
-	// was asked.
+	// StepOff means the settings turn the step off: its port list (or, for the TLS
+	// step, its list of offers) is empty. Nothing was asked.
 	StepOff StepState = "off"
 )
 
@@ -145,10 +147,10 @@ type Step[R any] struct {
 }
 
 // Run is the record of one enumeration run: which warrant and run it was, when
-// it began and ended, how each of the three steps went and what each found, and
+// it began and ended, how each of the four steps went and what each found, and
 // whether the audit log agrees with what the steps say they asked for.
 //
-// It holds the three results and text this package wrote, and nothing else: what
+// It holds the four results and text this package wrote, and nothing else: what
 // a target said is in it only as the steps keep it, cleaned and bounded.
 type Run struct {
 	// ID and WarrantID are the run and the warrant the prober was bound to.
@@ -163,6 +165,9 @@ type Run struct {
 	Liveness Step[Result]        `json:"liveness"`
 	Services Step[ServiceResult] `json:"services"`
 	Web      Step[WebResult]     `json:"web"`
+	// TLS is what the TLS offers step found out about the servers the services step
+	// found open and silent. It reads the services result and nothing of the others.
+	TLS Step[OffersResult] `json:"tls"`
 	// Records is how many records the audit log holds for the run when it ended,
 	// and Unattributed how many of them fall outside every step: written between
 	// steps or after the last, by something other than the steps.
@@ -174,7 +179,7 @@ type Run struct {
 // step's own first.
 func (r Run) AuditProblems() []string {
 	var out []string
-	for _, s := range []StepInfo{r.Liveness.StepInfo, r.Services.StepInfo, r.Web.StepInfo} {
+	for _, s := range []StepInfo{r.Liveness.StepInfo, r.Services.StepInfo, r.Web.StepInfo, r.TLS.StepInfo} {
 		for _, p := range s.Audit.Problems {
 			out = append(out, string(s.Name)+": "+p)
 		}
@@ -203,25 +208,29 @@ var (
 
 // RunConfig bounds a whole run: one configuration for each step. Every field
 // comes from the settings (see RunConfigFrom). A step whose port list is empty is
-// off.
+// off, and so is the TLS step when no offer is listed.
 type RunConfig struct {
 	Liveness Config
 	Services ServiceConfig
 	Web      WebConfig
+	TLS      OfferConfig
 	// Now stamps the run and its steps. Nil means time.Now. A step with no clock
 	// of its own uses this one, so the record has one. It is not what a warrant's
 	// window is judged by: the transport has its own clock.
 	Now func() time.Time
 }
 
-// RunConfigFrom takes the limits of every step from the settings.
-func RunConfigFrom(s settings.EnumSettings) RunConfig {
-	return RunConfig{Liveness: ConfigFrom(s), Services: ServiceConfigFrom(s), Web: WebConfigFrom(s)}
+// RunConfigFrom takes the limits of every step from the settings: the names and
+// ports from the enumeration settings, and the offers the TLS step may put from
+// the TCP settings (tcp.tls_offers).
+func RunConfigFrom(e settings.EnumSettings, t settings.TCPSettings) RunConfig {
+	return RunConfig{Liveness: ConfigFrom(e), Services: ServiceConfigFrom(e), Web: WebConfigFrom(e), TLS: OfferConfigFrom(e, t)}
 }
 
 func (c RunConfig) livenessOn() bool { return len(c.Liveness.Ports) > 0 }
 func (c RunConfig) servicesOn() bool { return len(c.Services.Ports) > 0 }
 func (c RunConfig) webOn() bool      { return len(c.Web.Endpoints) > 0 }
+func (c RunConfig) tlsOn() bool      { return len(c.TLS.Offers) > 0 }
 
 // validate checks every step that is on, before anything is asked, so a bad
 // limit in a late step cannot be found only after the early steps have run.
@@ -241,10 +250,20 @@ func (c RunConfig) validate() error {
 			return err
 		}
 	}
+	if c.tlsOn() {
+		if err := c.TLS.validate(); err != nil {
+			return err
+		}
+	}
 	if !c.livenessOn() && (c.servicesOn() || c.webOn()) {
 		return errors.New("enum: no liveness port is listed (enum.liveness_ports) while the service or web step is on: " +
 			"they ask only about names a liveness check found answering, so nothing would be asked; " +
 			"list a liveness port, or empty the service and web ports as well")
+	}
+	if !c.servicesOn() && c.tlsOn() {
+		return errors.New("enum: no service port is listed (enum.service_ports) while TLS offers are (tcp.tls_offers): " +
+			"the offers step asks only about the open ports a service run found, so nothing would be asked; " +
+			"list a service port, or empty the list of offers as well")
 	}
 	return nil
 }
@@ -263,15 +282,20 @@ func (c RunConfig) clocked() RunConfig {
 	if c.Web.Now == nil {
 		c.Web.Now = c.Now
 	}
+	if c.TLS.Now == nil {
+		c.TLS.Now = c.Now
+	}
 	return c
 }
 
-// Enumerate runs the three steps of active-safe enumeration over a plan, one
+// Enumerate runs the four steps of active-safe enumeration over a plan, one
 // after another, and returns the record of the run: liveness first, then the
-// services and the front pages of the names it found live. The steps are
-// sequential, so the rate limits are shared fairly among them, and the two that
+// services and the front pages of the names it found live, and last the TLS
+// offers put to the servers the services step found open and silent. The steps
+// are sequential, so the rate limits are shared fairly among them. The two that
 // follow the liveness check are given its result and read nothing of it but the
-// names, their state, their origin and the sources that named them.
+// names, their state, their origin and the sources that named them, and the last
+// is given the services result as it is and reads of it only what PutOffers does.
 //
 // The prober is bound to one warrant, one run and one tier before it gets here,
 // and the record takes its warrant and its run from the prober, so it cannot name
@@ -292,9 +316,10 @@ func (c RunConfig) clocked() RunConfig {
 // could not be told from the first.
 //
 // Every step that is on is checked for valid limits before the first call, and a
-// step that is off (an empty port list) asks nothing. The service and web steps
-// ask about names a liveness check found answering, so they cannot be on while
-// the liveness check is off.
+// step that is off (an empty port list, or no listed offer) asks nothing. The
+// service and web steps ask about names a liveness check found answering, so they
+// cannot be on while the liveness check is off, and the TLS step asks about the
+// ports a service run found open, so it cannot be on while the services step is off.
 //
 // When the context ends, or a refusal that applies to the whole run stops a step,
 // the record comes back with what the steps found, the step that was cut marked
@@ -328,7 +353,7 @@ func Enumerate(ctx context.Context, p RunProber, audit AuditTally, plan Plan, cf
 	run := Run{ID: b.RunID, WarrantID: b.WarrantID, Tier: b.Tier, StartedAt: x.now()}
 
 	run.Liveness = runStep(x, stepPlan[Result]{
-		name: StepLiveness, on: cfg.livenessOn(),
+		name: StepLiveness, on: cfg.livenessOn(), off: whyPortsOff,
 		doors: []doorSpec{{doorResolve, transport.ActionResolve}, {doorBanner, transport.ActionBanner}},
 		run: func(ctx context.Context, d *ledger) (Result, error) {
 			return CheckLiveness(ctx, d, plan, cfg.Liveness)
@@ -338,7 +363,7 @@ func Enumerate(ctx context.Context, p RunProber, audit AuditTally, plan Plan, cf
 		},
 	})
 	run.Services = runStep(x, stepPlan[ServiceResult]{
-		name: StepServices, on: cfg.servicesOn(),
+		name: StepServices, on: cfg.servicesOn(), off: whyPortsOff,
 		doors: []doorSpec{{doorBanner, transport.ActionBanner}, {doorHandshake, transport.ActionHandshake}},
 		run: func(ctx context.Context, d *ledger) (ServiceResult, error) {
 			return DetectServices(ctx, d, run.Liveness.Result, cfg.Services)
@@ -348,12 +373,20 @@ func Enumerate(ctx context.Context, p RunProber, audit AuditTally, plan Plan, cf
 		},
 	})
 	run.Web = runStep(x, stepPlan[WebResult]{
-		name: StepWeb, on: cfg.webOn(),
+		name: StepWeb, on: cfg.webOn(), off: whyPortsOff,
 		doors: []doorSpec{{doorPage, transport.ActionGet}},
 		run: func(ctx context.Context, d *ledger) (WebResult, error) {
 			return ReadWeb(ctx, d, run.Liveness.Result, cfg.Web)
 		},
 		own: func(r WebResult) [doorCount]int { return [doorCount]int{doorPage: r.Requests} },
+	})
+	run.TLS = runStep(x, stepPlan[OffersResult]{
+		name: StepTLS, on: cfg.tlsOn(), off: whyOffersOff,
+		doors: []doorSpec{{doorOffer, transport.ActionOffer}},
+		run: func(ctx context.Context, d *ledger) (OffersResult, error) {
+			return PutOffers(ctx, d, run.Services.Result, cfg.TLS)
+		},
+		own: func(r OffersResult) [doorCount]int { return [doorCount]int{doorOffer: r.Offers} },
 	})
 
 	run.EndedAt = x.now()
@@ -395,14 +428,22 @@ type execution struct {
 
 // stepPlan describes one step to runStep.
 type stepPlan[R any] struct {
-	name  StepName
-	on    bool
+	name StepName
+	on   bool
+	// off says in words what turns the step off, for the record of a step that is.
+	off   string
 	doors []doorSpec
 	// run makes the step's calls, all through the ledger it is given.
 	run func(ctx context.Context, d *ledger) (R, error)
 	// own reads from the result how many calls the step says it made at each door.
 	own func(R) [doorCount]int
 }
+
+// What a step that is off says about why, by what switches it off.
+const (
+	whyPortsOff  = "turned off in the settings: its port list is empty"
+	whyOffersOff = "turned off in the settings: its list of offers is empty (tcp.tls_offers)"
+)
 
 // doorSpec pairs a door with the action its records carry.
 type doorSpec struct {
@@ -416,7 +457,7 @@ func runStep[R any](x *execution, sp stepPlan[R]) Step[R] {
 	st := Step[R]{StepInfo: StepInfo{Name: sp.name}}
 	switch {
 	case !sp.on:
-		st.State, st.Why = StepOff, "turned off in the settings: its port list is empty"
+		st.State, st.Why = StepOff, sp.off
 		return st
 	case x.cause != nil:
 		st.State, st.Why = StepNotRun, "an earlier step ended the run before this one began"
@@ -443,7 +484,7 @@ func runStep[R any](x *execution, sp stepPlan[R]) Step[R] {
 	return st
 }
 
-// door identifies one of the four ways a step asks the prober for something.
+// door identifies one of the five ways a step asks the prober for something.
 type door int
 
 const (
@@ -451,6 +492,7 @@ const (
 	doorBanner
 	doorHandshake
 	doorPage
+	doorOffer
 	doorCount
 )
 
@@ -530,6 +572,13 @@ func (l *ledger) Page(ctx context.Context, host string, port int, secure bool) (
 	pg, err := l.p.Page(ctx, host, port, secure)
 	l.answered(ctx, doorPage, err)
 	return pg, err
+}
+
+func (l *ledger) Offer(ctx context.Context, host string, port int, offer string) (*transport.OfferResult, error) {
+	l.asking(doorOffer)
+	r, err := l.p.Offer(ctx, host, port, offer)
+	l.answered(ctx, doorOffer, err)
+	return r, err
 }
 
 // mayLeaveNoRecord says whether a call that ended in err can have ended before

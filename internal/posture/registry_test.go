@@ -133,7 +133,8 @@ func TestARunWithEverythingOffSkipsEveryCheck(t *testing.T) {
 	run := enum.Run{ID: "run-1", WarrantID: "w-1", Tier: authz.TierActiveSafe, StartedAt: base, EndedAt: base, State: enum.RunComplete,
 		Liveness: enum.Step[enum.Result]{StepInfo: off(enum.StepLiveness)},
 		Services: enum.Step[enum.ServiceResult]{StepInfo: off(enum.StepServices)},
-		Web:      enum.Step[enum.WebResult]{StepInfo: off(enum.StepWeb)}}
+		Web:      enum.Step[enum.WebResult]{StepInfo: off(enum.StepWeb)},
+		TLS:      enum.Step[enum.OffersResult]{StepInfo: off(enum.StepTLS)}}
 	dec := &fakeDecider{}
 	rep, err := newRegistry(t, dec, newCheck("a", enum.StepLiveness), newCheck("b", enum.StepWeb)).Run(t.Context(), run)
 	if err != nil || states(rep) != "a=skipped b=skipped" || len(dec.requests()) != 0 {

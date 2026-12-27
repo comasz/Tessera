@@ -129,7 +129,7 @@ func scanShape(data []byte, c settings.Ceilings) error {
 		"hosts": c.Hosts, "addrs": c.ResolvedAddresses, "tried": c.LivenessPorts,
 		"ports": c.ServicePorts, "endpoints": c.WebPorts, "names": c.CertNames,
 		"headers": len(webHeaders), "sources": maxSources, "lines": maxAuditLines,
-		"problems": maxProblems,
+		"problems": maxProblems, "offers": len(settings.KnownTLSOffers()),
 	}
 	type frame struct {
 		array     bool
@@ -236,6 +236,7 @@ var stepActions = map[StepName][]string{
 	StepLiveness: {transport.ActionResolve, transport.ActionBanner},
 	StepServices: {transport.ActionBanner, transport.ActionHandshake},
 	StepWeb:      {transport.ActionGet},
+	StepTLS:      {transport.ActionOffer},
 }
 
 // Validate checks that r is a record Enumerate could have produced: every state
@@ -394,7 +395,8 @@ func (v *recordCheck) run(r Run) {
 	live := v.step("liveness", StepLiveness, r.Liveness.StepInfo)
 	serv := v.step("services", StepServices, r.Services.StepInfo)
 	web := v.step("web", StepWeb, r.Web.StepInfo)
-	v.stepStates(r, []StepInfo{r.Liveness.StepInfo, r.Services.StepInfo, r.Web.StepInfo})
+	tlsRan := v.step("tls", StepTLS, r.TLS.StepInfo)
+	v.stepStates(r, []StepInfo{r.Liveness.StepInfo, r.Services.StepInfo, r.Web.StepInfo, r.TLS.StepInfo})
 	if !v.ok() {
 		return
 	}
@@ -408,6 +410,9 @@ func (v *recordCheck) run(r Run) {
 	}
 	if !web && !isEmptyWeb(r.Web.Result) {
 		v.fail("web.result", "holds results of a step that did not run")
+	}
+	if !tlsRan && !isEmptyOffers(r.TLS.Result) {
+		v.fail("tls.result", "holds results of a step that did not run")
 	}
 	if !v.ok() {
 		return
@@ -427,12 +432,16 @@ func (v *recordCheck) run(r Run) {
 	if web {
 		v.web("web.result", r.Web.Result, r.Liveness.Result, liveHosts)
 	}
+	if tlsRan {
+		v.offers("tls.result", r.TLS.Result, r.Services.Result, r.TLS.State == StepDone)
+	}
 	// The accounting is read last: it is held against what the results count, so
 	// those have to be believable first.
 	if v.ok() {
 		v.audit("liveness.audit", r.Liveness.Audit, StepLiveness, live, []int{r.Liveness.Result.Lookups, r.Liveness.Result.Contacts})
 		v.audit("services.audit", r.Services.Audit, StepServices, serv, []int{r.Services.Result.Contacts, r.Services.Result.Handshakes})
 		v.audit("web.audit", r.Web.Audit, StepWeb, web, []int{r.Web.Result.Requests})
+		v.audit("tls.audit", r.TLS.Audit, StepTLS, tlsRan, []int{r.TLS.Result.Offers})
 	}
 }
 
@@ -457,7 +466,9 @@ func (v *recordCheck) step(path string, want StepName, s StepInfo) (ran bool) {
 
 // stepStates checks that the states of the steps tell one story with the state of
 // the run: the steps that are on run in order until one is stopped, the rest of
-// them do not run, and a step is off only because its ports are not listed.
+// them do not run, and a step is off only because its ports (or, for the TLS step,
+// its offers) are not listed. The steps are given in the order a run takes them:
+// liveness, services, web and TLS.
 func (v *recordCheck) stepStates(r Run, steps []StepInfo) {
 	stopped := -1
 	for i, s := range steps {
@@ -490,6 +501,11 @@ func (v *recordCheck) stepStates(r Run, steps []StepInfo) {
 	// that check off they are off.
 	if steps[0].State == StepOff && (steps[1].State != StepOff || steps[2].State != StepOff) {
 		v.fail("liveness.state", "is off while a step that depends on it is not")
+	}
+	// The TLS step asks about the ports the service step found open, so with that
+	// step off it is off.
+	if steps[1].State == StepOff && steps[3].State != StepOff {
+		v.fail("tls.state", "is not off while the services step it reads is")
 	}
 }
 
@@ -557,6 +573,10 @@ func isEmptyServices(r ServiceResult) bool {
 
 func isEmptyWeb(r WebResult) bool {
 	return len(r.Hosts) == 0 && r.Cut == 0 && r.NotLive == 0 && r.Invalid == 0 && r.Requests == 0
+}
+
+func isEmptyOffers(r OffersResult) bool {
+	return len(r.Hosts) == 0 && r.Cut == 0 && r.NoPorts == 0 && r.Invalid == 0 && r.BadPorts == 0 && r.Offers == 0
 }
 
 // liveness checks the result of the liveness step.
@@ -893,5 +913,193 @@ func (v *recordCheck) redirect(p string, r *RedirectFact, status int, name strin
 	}
 	if r.SameName && !sameHost(name, r.Host) {
 		v.fail(p+".same_name", "says the redirect stays on the name when its host is not the name")
+	}
+}
+
+// offers checks the result of the TLS offers step against the service result it
+// was given. Which names and ports it holds is not a thing it could have chosen:
+// they are the ones PutOffers takes from that result, the open ports whose server
+// stayed silent, so the check asks the same function and holds the record to what
+// it gives. done says the step ran to the end, so that every offer it counts was
+// put and appears in the result.
+func (v *recordCheck) offers(path string, r OffersResult, svc ServiceResult, done bool) {
+	v.count(path+".cut", r.Cut, maxCount)
+	v.count(path+".no_ports", r.NoPorts, maxCount)
+	v.count(path+".invalid", r.Invalid, maxCount)
+	v.count(path+".bad_ports", r.BadPorts, maxCount)
+	v.count(path+".hosts", len(r.Hosts), v.c.Hosts)
+	if !v.ok() {
+		return
+	}
+	// No limit on names: what the step's own limit left out is in Cut.
+	want, sel := selectSilent(svc.Hosts, len(svc.Hosts))
+	switch {
+	case r.NoPorts != sel.noPorts:
+		v.fail(path+".no_ports", "is not the number of names the services result found no open silent port on")
+	case r.Invalid != sel.invalid:
+		v.fail(path+".invalid", "is not the number of names the services result holds in a form that is not plain")
+	case r.BadPorts != sel.badPorts:
+		v.fail(path+".bad_ports", "is not the number of ports the services result holds twice or outside the port numbers")
+	case len(r.Hosts)+r.Cut != len(want):
+		v.fail(path+".hosts", "with the names left out is not the number of names the services result found an open silent port on")
+	}
+	if !v.ok() {
+		return
+	}
+
+	// Every port of every name holds the same offers in the same order: the ones the
+	// settings list.
+	var offers []string
+	if len(r.Hosts) > 0 && len(r.Hosts[0].Ports) > 0 {
+		for _, o := range r.Hosts[0].Ports[0].Offers {
+			offers = append(offers, o.Offer)
+		}
+		known := settings.KnownTLSOffers()
+		if len(offers) < 1 || len(offers) > len(known) {
+			v.fail(idx(path+".hosts", 0)+".ports[0].offers", fmt.Sprintf("lists %d offers, outside 1 to %d", len(offers), len(known)))
+		}
+		for i, o := range offers {
+			if v.ok() && !slices.Contains(known, o) {
+				v.fail(idx(idx(path+".hosts", 0)+".ports[0].offers", i)+".offer", "is not an offer Tessera knows")
+			}
+			if v.ok() && slices.Contains(offers[:i], o) {
+				v.fail(idx(idx(path+".hosts", 0)+".ports[0].offers", i)+".offer", "is an offer listed before")
+			}
+		}
+	}
+	put, total := 0, 0
+	for i, h := range r.Hosts {
+		if !v.ok() {
+			return
+		}
+		p := idx(path+".hosts", i)
+		if h.Name != want[i].Name {
+			v.fail(p+".name", "is not the name with an open silent port in this place in the services result")
+			return
+		}
+		if h.Origin != want[i].Origin || !slices.Equal(h.Sources, want[i].Sources) {
+			v.fail(p+".origin", "says where the name came from differently from the services result")
+			return
+		}
+		if len(h.Ports) != len(want[i].ports) {
+			v.fail(p+".ports", "does not list the open silent ports the services result found on the name")
+			return
+		}
+		reached, nameEnded := false, false
+		for j, pr := range h.Ports {
+			q := idx(p+".ports", j)
+			if pr.Port != want[i].ports[j].port {
+				v.fail(q+".port", "is not the open silent port in this place in the services result")
+				return
+			}
+			if pr.TLSSeen != want[i].ports[j].tlsSeen {
+				v.fail(q+".tls_seen", "says differently from the services result whether a handshake completed on the port")
+				return
+			}
+			if len(pr.Offers) != len(offers) {
+				v.fail(q+".offers", "does not list the same offers as the first port")
+				return
+			}
+			n := v.portOffers(q, pr, offers, nameEnded)
+			put += n
+			total += len(pr.Offers)
+			reached = reached || n > 0
+			for _, o := range pr.Offers {
+				nameEnded = nameEnded || o.State == OfferRefused
+			}
+		}
+		v.maybe(p+".checked_at", h.CheckedAt, reached)
+	}
+	if !v.ok() {
+		return
+	}
+	// The count is of what was asked: at least the offers that came back with an
+	// answer or an error, and in a step that ran to the end exactly those, since an
+	// ask that ends as not reached is one that the end of the run cut.
+	v.count(path+".offers", r.Offers, total)
+	switch {
+	case v.ok() && r.Offers < put:
+		v.fail(path+".offers", "is less than the number of offers that have an answer")
+	case v.ok() && done && r.Offers != put:
+		v.fail(path+".offers", "is not the number of offers that have an answer, in a step that ran to the end")
+	}
+}
+
+// portOffers checks the offers of one port and returns how many were put (are in a
+// state other than not checked). nameEnded says that an earlier port of the name
+// ended the check of the name, so nothing on this one was put.
+func (v *recordCheck) portOffers(p string, pr PortOffers, offers []string, nameEnded bool) (put int) {
+	ended := nameEnded
+	for k, o := range pr.Offers {
+		q := idx(p+".offers", k)
+		if o.Offer != offers[k] {
+			v.fail(q+".offer", "is not the offer in this place for the first port")
+		}
+		v.offerResult(q, o)
+		if !v.ok() {
+			return 0
+		}
+		switch {
+		case o.State == OfferNotChecked:
+		case ended:
+			v.fail(q+".state", "says an offer was put after the check of the port or the name had ended")
+			return 0
+		default:
+			put++
+		}
+		// What ends the check of the rest of the port: nothing accepted a connection
+		// on it, the transport refused the name, or the port was silent and no TLS had
+		// been seen on it and the first answer did not show a TLS server.
+		switch o.State {
+		case OfferNoAnswer, OfferRefused, OfferNotChecked:
+			ended = true
+		}
+		if k == 0 && !pr.TLSSeen && o.State != OfferAccepted && o.State != OfferDeclinedByAlert {
+			ended = true
+		}
+	}
+	return put
+}
+
+// offerResult checks one offer's state and what goes with it.
+func (v *recordCheck) offerResult(p string, o OfferResult) {
+	answered := false
+	switch o.State {
+	case OfferAccepted, OfferDeclinedByAlert, OfferDeclinedByClose:
+		answered = true
+	case OfferNoAnswer, OfferRefused, OfferFailed, OfferNotChecked:
+	default:
+		v.fail(p+".state", "is not a state Tessera knows")
+		return
+	}
+	// An answer has no explanation, and anything else has one.
+	v.why(p+".why", o.Why, answered)
+	if !answered && o.Why == "" {
+		v.fail(p+".why", "gives no reason for a state that needs one")
+	}
+	if answered {
+		v.addr(p+".addr", o.Addr)
+	} else if o.Addr.IsValid() {
+		v.fail(p+".addr", "gives an address for an offer the server did not answer")
+	}
+	if o.State != OfferAccepted {
+		if o.Version != "" {
+			v.fail(p+".version", "gives a version for an offer the server did not accept")
+		}
+		if o.CipherSuite != "" {
+			v.fail(p+".cipher_suite", "gives a cipher suite for an offer the server did not accept")
+		}
+		return
+	}
+	v.ascii(p+".version", o.Version, maxVersionText)
+	v.ascii(p+".cipher_suite", o.CipherSuite, maxVersionText)
+	if !v.ok() {
+		return
+	}
+	if !slices.Contains(versionsOf[o.Offer], o.Version) {
+		v.fail(p+".version", "is not a version the server can have accepted this offer at")
+	}
+	if !suiteFits(o.Offer, o.CipherSuite) {
+		v.fail(p+".cipher_suite", "is not a cipher suite the server can have chosen under this offer")
 	}
 }

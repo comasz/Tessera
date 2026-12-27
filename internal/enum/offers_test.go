@@ -117,11 +117,12 @@ func offerOf(t testing.TB, p PortOffers, offer string) OfferResult {
 	return OfferResult{}
 }
 
-// reply builds the transport's answer to an offer.
+// reply builds the transport's answer to an offer. A server that accepts has chosen
+// a version and a cipher suite from what the offer held, as a real one must.
 func reply(offer string, port int, answer transport.Answer) *transport.OfferResult {
 	r := &transport.OfferResult{Offer: offer, Addr: docAddr, Port: uint16(port), Answer: answer} //nolint:gosec // test ports are small
 	if answer == transport.AnswerAccepted {
-		r.Version, r.CipherSuite = tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+		r.Version, r.CipherSuite = chosenFor[offer][0], chosenFor[offer][1]
 	}
 	return r
 }
@@ -198,15 +199,34 @@ func TestAnAcceptedOfferSaysWhatTheServerChoseInWordsAndWhereItWasMade(t *testin
 	if o.Addr != netip.MustParseAddr("192.0.2.77") {
 		t.Errorf("addr = %v: an address is kept unmapped and without the zone of an interface of this machine", o.Addr)
 	}
-	// An unknown version still comes out as words, made here from a number.
-	p.offer = func(_ context.Context, _ string, port int, offer string) (*transport.OfferResult, error) {
-		r := reply(offer, port, transport.AnswerAccepted)
-		r.Version, r.CipherSuite = 0x7f7f, 0xbeef
-		return r, nil
-	}
-	res = putOffers(t, p, tlsHosts([]int{443}, "a.example.com"), offerCfg(settings.TLSOffer10))
-	if o := res.Hosts[0].Ports[0].Offers[0]; o.Version == "" || o.CipherSuite == "" || o.State != OfferAccepted {
-		t.Errorf("an accepted offer with numbers nobody knows = %+v", o)
+	// A version or a suite the offer did not hold cannot have been chosen by a server
+	// that was asked that offer: the answer is not read as an acceptance.
+	for _, c := range []struct {
+		name           string
+		version, suite uint16
+		fits           bool
+	}{
+		{"what the offer holds", tls.VersionTLS10, tls.TLS_RSA_WITH_RC4_128_SHA, true},
+		{"numbers nobody knows", 0x7f7f, 0xbeef, false},
+		{"a later version", tls.VersionTLS13, tls.TLS_RSA_WITH_RC4_128_SHA, false},
+		{"a version the offer does not hold", tls.VersionTLS11, tls.TLS_RSA_WITH_RC4_128_SHA, false},
+		{"a suite of TLS 1.3", tls.VersionTLS10, tls.TLS_AES_128_GCM_SHA256, false},
+		{"a suite nobody names", tls.VersionTLS10, 0xbeef, false},
+		{"no version and no suite", 0, 0, false},
+	} {
+		p.offer = func(_ context.Context, _ string, port int, offer string) (*transport.OfferResult, error) {
+			r := reply(offer, port, transport.AnswerAccepted)
+			r.Version, r.CipherSuite = c.version, c.suite
+			return r, nil
+		}
+		res = putOffers(t, p, tlsHosts([]int{443}, "a.example.com"), offerCfg(settings.TLSOffer10))
+		o := res.Hosts[0].Ports[0].Offers[0]
+		switch {
+		case c.fits && o.State != OfferAccepted:
+			t.Errorf("%s: offer = %+v, want accepted", c.name, o)
+		case !c.fits && (o.State != OfferFailed || o.Version != "" || o.CipherSuite != "" || o.Why == "" || o.Addr.IsValid()):
+			t.Errorf("%s: offer = %+v, want failed with a reason, and no version, suite or address", c.name, o)
+		}
 	}
 }
 

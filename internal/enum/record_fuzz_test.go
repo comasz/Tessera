@@ -14,10 +14,11 @@ import (
 	"time"
 
 	"github.com/comasz/tessera/internal/authz"
+	"github.com/comasz/tessera/internal/settings"
 	"github.com/comasz/tessera/internal/transport"
 )
 
-// A run must always be keepable. These tests feed the three steps what a hostile
+// A run must always be keepable. These tests feed the four steps what a hostile
 // server and a hostile resolver can say, in every way a call can end, and hold
 // the result to the one rule that matters here: whatever came in, the record that
 // comes out is written, read back identical and is the same bytes when written
@@ -109,10 +110,33 @@ func FuzzWhatAServerAndAResolverSayLeavesARunThatCanBeKept(f *testing.F) {
 			return pg, nil
 		}
 
+		e.p.offer = func(_ context.Context, _ string, port int, offer string) (*transport.OfferResult, error) {
+			if err := outcome(4); err != nil {
+				return nil, err
+			}
+			// What the server answers, picked by a byte. An acceptance carries what a
+			// server could have chosen under the offer, or numbers that are not, which
+			// the step must not read as an acceptance; an answer can also be for
+			// another offer than the one asked.
+			answers := []transport.Answer{transport.AnswerAccepted, transport.AnswerDeclinedByAlert, transport.AnswerDeclinedByClose, 0}
+			r := &transport.OfferResult{Offer: offer, Addr: addrs[len(addrs)-1], Port: uint16(port), Answer: answers[(int(shape)+int(mode)+len(offer))%len(answers)]} //nolint:gosec // test ports are small
+			if r.Answer == transport.AnswerAccepted {
+				r.Version, r.CipherSuite = chosenFor[offer][0], chosenFor[offer][1]
+				if shape&2 != 0 {
+					r.Version, r.CipherSuite = uint16(shape)<<8|uint16(mode), uint16(len(banner)&0xffff) //nolint:gosec // masked to 16 bits
+				}
+			}
+			if shape&1 != 0 && mode&1 != 0 {
+				r.Offer = settings.TLSOffer13
+			}
+			return r, nil
+		}
+
 		cfg := runCfg()
 		cfg.Services = serviceCfg(443, 22)
+		cfg.TLS = offerCfg(settings.KnownTLSOffers()...)
 		w := int(shape%3) + 1
-		cfg.Liveness.Concurrency, cfg.Services.Concurrency, cfg.Web.Concurrency = w, w, w
+		cfg.Liveness.Concurrency, cfg.Services.Concurrency, cfg.Web.Concurrency, cfg.TLS.Concurrency = w, w, w, w
 		run, err := e.enumerate(t.Context(), planOf("a.example.com", "b.example.com", "192.0.2.9"), cfg)
 		if errors.Is(err, ErrAuditMismatch) {
 			t.Fatalf("the log and the run disagree: %v", err)

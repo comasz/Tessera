@@ -22,12 +22,12 @@ import (
 type corruption struct {
 	field  string
 	why    string
-	from   string // which run to start from: "rich" (the default), "liveness" or "services" for one cut short
+	from   string // which run to start from: "rich" (the default), "liveness", "services" or "tls" for one cut short, or "offers" for the one that shows every state of an offer
 	change func(r *Run)
 	want   string
 }
 
-// stepOf gives the three steps of a run to a test that treats them alike.
+// stepOf gives the four steps of a run to a test that treats them alike.
 var stepOf = []struct {
 	name string
 	step StepName
@@ -36,6 +36,7 @@ var stepOf = []struct {
 	{"liveness", StepLiveness, func(r *Run) *StepInfo { return &r.Liveness.StepInfo }},
 	{"services", StepServices, func(r *Run) *StepInfo { return &r.Services.StepInfo }},
 	{"web", StepWeb, func(r *Run) *StepInfo { return &r.Web.StepInfo }},
+	{"tls", StepTLS, func(r *Run) *StepInfo { return &r.TLS.StepInfo }},
 }
 
 func tooLong(n int) string { return strings.Repeat("x", n) }
@@ -80,7 +81,7 @@ func corruptions() []corruption {
 	// What every step says about itself, and the accounting against the log.
 	for i, st := range stepOf {
 		name, info := st.name, st.info
-		add(name+".name", "the name of another step", func(r *Run) { info(r).Name = stepOf[(i+1)%3].step }, name+".name")
+		add(name+".name", "the name of another step", func(r *Run) { info(r).Name = stepOf[(i+1)%len(stepOf)].step }, name+".name")
 		add(name+".state", "unknown", func(r *Run) { info(r).State = "paused" }, name+".state")
 		add(name+".why", "a reason for a step that is done", func(r *Run) { info(r).Why = "because" }, name+".why")
 		add(name+".started_at", "unset for a step that ran", func(r *Run) { info(r).StartedAt = time.Time{} }, name+".started_at")
@@ -113,10 +114,13 @@ func corruptions() []corruption {
 	addFrom("liveness", "services.result", "findings of a step that did not run", func(r *Run) { r.Services.Result.Cut = 1 }, "services.result")
 	addFrom("liveness", "web.result", "findings of a step that did not run", func(r *Run) { r.Web.Result.Requests = 1 }, "web.result")
 	addFrom("liveness", "services.result.hosts", "hosts of a step that did not run", func(r *Run) { r.Services.Result.Hosts = []HostServices{{Name: "a.example.com"}} }, "services.result")
+	addFrom("liveness", "tls.result", "findings of a step that did not run", func(r *Run) { r.TLS.Result.Offers = 1 }, "tls.result")
+	addFrom("liveness", "tls.result.hosts", "hosts of a step that did not run", func(r *Run) { r.TLS.Result.Hosts = []HostOffers{{Name: "a.example.com"}} }, "tls.result")
 	add("liveness.result", "findings of a step that is off", func(r *Run) {
 		r.Liveness.State, r.Liveness.Why, r.Liveness.StartedAt, r.Liveness.EndedAt, r.Liveness.Audit = StepOff, "off", time.Time{}, time.Time{}, AuditCheck{}
 		r.Services.State, r.Services.Why, r.Services.StartedAt, r.Services.EndedAt, r.Services.Audit = StepOff, "off", time.Time{}, time.Time{}, AuditCheck{}
 		r.Web.State, r.Web.Why, r.Web.StartedAt, r.Web.EndedAt, r.Web.Audit = StepOff, "off", time.Time{}, time.Time{}, AuditCheck{}
+		r.TLS.State, r.TLS.Why, r.TLS.StartedAt, r.TLS.EndedAt, r.TLS.Audit = StepOff, "off", time.Time{}, time.Time{}, AuditCheck{}
 	}, "result")
 
 	// The states of the steps tell one story.
@@ -442,6 +446,21 @@ func corruptions() []corruption {
 		}
 	}, "web.result.hosts[0].endpoints[0].port")
 	add("liveness.result.hosts.port", "a live name with no port tried", func(r *Run) { r.Liveness.Result.Hosts[1].Tried = nil }, "is not the last port tried")
+	add("tls.state", "on while the services step it reads is off", func(r *Run) {
+		r.Services.State, r.Services.Why, r.Services.StartedAt, r.Services.EndedAt, r.Services.Audit, r.Services.Result = StepOff, "off", time.Time{}, time.Time{}, AuditCheck{}, ServiceResult{}
+		r.Web.State, r.Web.Why, r.Web.StartedAt, r.Web.EndedAt, r.Web.Audit, r.Web.Result = StepOff, "off", time.Time{}, time.Time{}, AuditCheck{}, WebResult{}
+	}, "is not off while the services step it reads is")
+	add("state", "the offers step not run though none was stopped", func(r *Run) {
+		r.TLS.State, r.TLS.Why, r.TLS.StartedAt, r.TLS.EndedAt, r.TLS.Audit, r.TLS.Result = StepNotRun, "x", time.Time{}, time.Time{}, AuditCheck{}, OffersResult{}
+	}, "did not run though none before it was stopped")
+	addFrom("services", "state", "the offers step done after a step was stopped", func(r *Run) {
+		r.TLS.State, r.TLS.Why, r.TLS.StartedAt, r.TLS.EndedAt = StepDone, "", r.StartedAt, r.EndedAt
+		r.TLS.Audit = AuditCheck{Lines: []AuditLine{{Action: "tls-offer"}}}
+	}, "ran to the end after one was stopped")
+	addFrom("services", "state", "the offers step stopped after a step was stopped", func(r *Run) {
+		r.TLS.State, r.TLS.StartedAt, r.TLS.EndedAt = StepStopped, r.StartedAt, r.EndedAt
+		r.TLS.Audit = AuditCheck{Lines: []AuditLine{{Action: "tls-offer"}}}
+	}, "two steps")
 	add("liveness.state", "off while only the web step is on", func(r *Run) {
 		r.Liveness.State, r.Liveness.Why, r.Liveness.StartedAt, r.Liveness.EndedAt, r.Liveness.Audit, r.Liveness.Result = StepOff, "off", time.Time{}, time.Time{}, AuditCheck{}, Result{}
 		r.Services.State, r.Services.Why, r.Services.StartedAt, r.Services.EndedAt, r.Services.Audit, r.Services.Result = StepOff, "off", time.Time{}, time.Time{}, AuditCheck{}, ServiceResult{}
@@ -485,11 +504,140 @@ func corruptions() []corruption {
 	add("web.result.hosts.endpoints.page.redirect.same_name", "true for a redirect that points nowhere readable", func(r *Run) {
 		r.Web.Result.Hosts[3].Endpoints[1].Page.Redirect = &RedirectFact{Status: 302, SameName: true}
 	}, "says where an unreadable address points")
+
+	// The TLS offers step. The run they start from is richRun, in which the hosts are
+	// a and self (each with one port, 443, that completed a handshake) and the offers
+	// tls-1.0, tls-1.1, tls-1.2 and suites-rc4, answered in turn:
+	//
+	//	a     accepted, declined by an alert, accepted, declined by closing
+	//	self  declined by an alert, failed, accepted, no server
+	//
+	// or offersRun and stoppedRun, said where a row starts from them.
+	const tlsH0, tlsH1 = "tls.result.hosts[0]", "tls.result.hosts[1]"
+	of := func(r *Run, h, k int) *OfferResult { return &r.TLS.Result.Hosts[h].Ports[0].Offers[k] }
+	allPorts := func(r *Run, fn func(p *PortOffers)) {
+		for i := range r.TLS.Result.Hosts {
+			for j := range r.TLS.Result.Hosts[i].Ports {
+				fn(&r.TLS.Result.Hosts[i].Ports[j])
+			}
+		}
+	}
+	add("tls.result.cut", "negative", func(r *Run) { r.TLS.Result.Cut = -1 }, "tls.result.cut")
+	add("tls.result.cut", "names left out that the services result found nothing to ask on", func(r *Run) { r.TLS.Result.Cut = 1 }, "tls.result.hosts")
+	add("tls.result.no_ports", "negative", func(r *Run) { r.TLS.Result.NoPorts = -1 }, "tls.result.no_ports")
+	add("tls.result.no_ports", "not the number of names with no open silent port", func(r *Run) { r.TLS.Result.NoPorts++ }, "tls.result.no_ports")
+	add("tls.result.invalid", "negative", func(r *Run) { r.TLS.Result.Invalid = -1 }, "tls.result.invalid")
+	add("tls.result.invalid", "names that were not plain, though the services result holds only plain ones", func(r *Run) { r.TLS.Result.Invalid = 1 }, "tls.result.invalid")
+	add("tls.result.bad_ports", "negative", func(r *Run) { r.TLS.Result.BadPorts = -1 }, "tls.result.bad_ports")
+	add("tls.result.bad_ports", "ports that were listed twice, though the services result holds each once", func(r *Run) { r.TLS.Result.BadPorts = 1 }, "tls.result.bad_ports")
+	add("tls.result.offers", "negative", func(r *Run) { r.TLS.Result.Offers = -1 }, "tls.result.offers")
+	add("tls.result.offers", "more than the offers there are", func(r *Run) { r.TLS.Result.Offers = 99 }, "tls.result.offers")
+	addFrom("offers", "tls.result.offers", "fewer than the offers that have an answer", func(r *Run) { r.TLS.Result.Offers-- }, "is less than the number of offers that have an answer")
+	addFrom("offers", "tls.result.offers", "more than the offers put, in a step that ran to the end", func(r *Run) { r.TLS.Result.Offers++ }, "in a step that ran to the end")
+
+	add("tls.result.hosts", "a name missing: the others and the cut do not make the names with an open silent port", func(r *Run) {
+		r.TLS.Result.Hosts = r.TLS.Result.Hosts[:1]
+	}, "tls.result.hosts")
+	add("tls.result.hosts", "more than the most names a run looks at", func(r *Run) {
+		h := r.TLS.Result.Hosts[0]
+		r.TLS.Result.Hosts = make([]HostOffers, settings.EnumCeilings().Hosts+1)
+		for i := range r.TLS.Result.Hosts {
+			r.TLS.Result.Hosts[i] = h
+		}
+	}, "tls.result.hosts")
+	add("tls.result.hosts.name", "not the name in its place", func(r *Run) {
+		h := r.TLS.Result.Hosts
+		h[0], h[1] = h[1], h[0]
+	}, tlsH0+".name")
+	add("tls.result.hosts.name", "a name the services result found no open silent port on", func(r *Run) { r.TLS.Result.Hosts[1].Name = "mail.example.com" }, tlsH1+".name")
+	add("tls.result.hosts.origin", "different from the services result's", func(r *Run) { r.TLS.Result.Hosts[0].Origin = OriginWarrant }, tlsH0+".origin")
+	add("tls.result.hosts.sources", "different from the services result's", func(r *Run) { r.TLS.Result.Hosts[0].Sources = nil }, tlsH0+".origin")
+	add("tls.result.hosts.checked_at", "unset for a name whose offers were put", func(r *Run) { r.TLS.Result.Hosts[0].CheckedAt = time.Time{} }, tlsH0+".checked_at")
+	add("tls.result.hosts.checked_at", "not in UTC", func(r *Run) {
+		r.TLS.Result.Hosts[0].CheckedAt = r.TLS.Result.Hosts[0].CheckedAt.In(time.FixedZone("x", 60))
+	}, tlsH0+".checked_at")
+	addFrom("tls", "tls.result.hosts.checked_at", "set for a name no offer of which was put", func(r *Run) { r.TLS.Result.Hosts[1].CheckedAt = r.StartedAt }, "tls.result.hosts[1].checked_at")
+
+	add("tls.result.hosts.ports", "none, where the services result found an open silent port", func(r *Run) { r.TLS.Result.Hosts[0].Ports = nil }, tlsH0+".ports")
+	add("tls.result.hosts.ports.port", "not the port in its place", func(r *Run) { r.TLS.Result.Hosts[0].Ports[0].Port = 8443 }, tlsH0+".ports[0].port")
+	add("tls.result.hosts.ports.tls_seen", "not what the services result says about the handshake", func(r *Run) { r.TLS.Result.Hosts[0].Ports[0].TLSSeen = false }, tlsH0+".ports[0].tls_seen")
+	add("tls.result.hosts.ports.offers", "another list from the first port's", func(r *Run) {
+		p := &r.TLS.Result.Hosts[1].Ports[0]
+		p.Offers = p.Offers[:3]
+	}, tlsH1+".ports[0].offers")
+	add("tls.result.hosts.ports.offers", "none", func(r *Run) { allPorts(r, func(p *PortOffers) { p.Offers = nil }) }, tlsH0+".ports[0].offers")
+	add("tls.result.hosts.ports.offers", "more than there are offers", func(r *Run) {
+		allPorts(r, func(p *PortOffers) { p.Offers = make([]OfferResult, len(settings.KnownTLSOffers())+1) })
+	}, tlsH0+".ports[0].offers")
+	add("tls.result.hosts.ports.offers.offer", "not the first port's offer in its place", func(r *Run) { of(r, 1, 1).Offer = settings.TLSOffer12 }, tlsH1+".ports[0].offers[1].offer")
+	add("tls.result.hosts.ports.offers.offer", "an offer nobody knows", func(r *Run) { allPorts(r, func(p *PortOffers) { p.Offers[1].Offer = "tls-0.9" }) }, tlsH0+".ports[0].offers[1].offer")
+	add("tls.result.hosts.ports.offers.offer", "an offer listed twice", func(r *Run) {
+		allPorts(r, func(p *PortOffers) { p.Offers[1].Offer = p.Offers[0].Offer })
+	}, tlsH0+".ports[0].offers[1].offer")
+
+	add("tls.result.hosts.ports.offers.state", "unknown", func(r *Run) { of(r, 0, 1).State = "maybe" }, tlsH0+".ports[0].offers[1].state")
+	add("tls.result.hosts.ports.offers.why", "a reason for an offer that was accepted", func(r *Run) { of(r, 0, 0).Why = "because" }, tlsH0+".ports[0].offers[0].why")
+	add("tls.result.hosts.ports.offers.why", "a reason for an offer that was declined by an alert", func(r *Run) { of(r, 0, 1).Why = "because" }, tlsH0+".ports[0].offers[1].why")
+	add("tls.result.hosts.ports.offers.why", "a reason for an offer that was declined by closing", func(r *Run) { of(r, 0, 3).Why = "because" }, tlsH0+".ports[0].offers[3].why")
+	add("tls.result.hosts.ports.offers.why", "none for an offer that failed", func(r *Run) { of(r, 1, 1).Why = "" }, tlsH1+".ports[0].offers[1].why")
+	add("tls.result.hosts.ports.offers.why", "none for an offer that found no server", func(r *Run) { of(r, 1, 3).Why = "" }, tlsH1+".ports[0].offers[3].why")
+	add("tls.result.hosts.ports.offers.why", "not plain", func(r *Run) { of(r, 1, 1).Why = "a\nb" }, tlsH1+".ports[0].offers[1].why")
+	add("tls.result.hosts.ports.offers.why", "too long", func(r *Run) { of(r, 1, 1).Why = tooLong(maxWhy + 2) }, tlsH1+".ports[0].offers[1].why")
+	addFrom("offers", "tls.result.hosts.ports.offers.why", "none for an offer that was refused", func(r *Run) { of(r, 0, 1).Why = "" }, tlsH0+".ports[0].offers[1].why")
+	addFrom("offers", "tls.result.hosts.ports.offers.why", "none for an offer that was not checked", func(r *Run) { of(r, 0, 2).Why = "" }, tlsH0+".ports[0].offers[2].why")
+
+	add("tls.result.hosts.ports.offers.addr", "unset for an offer that was accepted", func(r *Run) { of(r, 0, 0).Addr = netip.Addr{} }, tlsH0+".ports[0].offers[0].addr")
+	add("tls.result.hosts.ports.offers.addr", "unset for an offer that was declined", func(r *Run) { of(r, 0, 1).Addr = netip.Addr{} }, tlsH0+".ports[0].offers[1].addr")
+	for _, bad := range []netip.Addr{netip.MustParseAddr("fe80::1%eth0"), netip.MustParseAddr("::ffff:192.0.2.1")} {
+		add("tls.result.hosts.ports.offers.addr", fmt.Sprintf("an address that is not in its shortest form without a zone (%v)", bad), func(r *Run) { of(r, 0, 0).Addr = bad }, tlsH0+".ports[0].offers[0].addr")
+	}
+	add("tls.result.hosts.ports.offers.addr", "given for an offer that failed", func(r *Run) { of(r, 1, 1).Addr = docAddr }, tlsH1+".ports[0].offers[1].addr")
+	add("tls.result.hosts.ports.offers.addr", "given for an offer that found no server", func(r *Run) { of(r, 1, 3).Addr = docAddr }, tlsH1+".ports[0].offers[3].addr")
+	addFrom("offers", "tls.result.hosts.ports.offers.addr", "given for an offer that was refused", func(r *Run) { of(r, 0, 1).Addr = docAddr }, tlsH0+".ports[0].offers[1].addr")
+	addFrom("offers", "tls.result.hosts.ports.offers.addr", "given for an offer that was not checked", func(r *Run) { of(r, 0, 2).Addr = docAddr }, tlsH0+".ports[0].offers[2].addr")
+
+	add("tls.result.hosts.ports.offers.version", "none for an accepted offer", func(r *Run) { of(r, 0, 0).Version = "" }, tlsH0+".ports[0].offers[0].version")
+	add("tls.result.hosts.ports.offers.version", "not the version the offer is for", func(r *Run) { of(r, 0, 0).Version = "TLS 1.2" }, tlsH0+".ports[0].offers[0].version")
+	add("tls.result.hosts.ports.offers.version", "TLS 1.3 for an offer of an older version", func(r *Run) { of(r, 0, 2).Version = "TLS 1.3" }, tlsH0+".ports[0].offers[2].version")
+	add("tls.result.hosts.ports.offers.version", "not ASCII", func(r *Run) { of(r, 0, 0).Version = "TLS 1.0 \u00e9" }, tlsH0+".ports[0].offers[0].version")
+	add("tls.result.hosts.ports.offers.version", "too long", func(r *Run) { of(r, 0, 0).Version = tooLong(maxVersionText + 1) }, tlsH0+".ports[0].offers[0].version")
+	add("tls.result.hosts.ports.offers.version", "given for an offer that was declined", func(r *Run) { of(r, 0, 1).Version = "TLS 1.1" }, tlsH0+".ports[0].offers[1].version")
+	add("tls.result.hosts.ports.offers.version", "given for an offer that failed", func(r *Run) { of(r, 1, 1).Version = "TLS 1.0" }, tlsH1+".ports[0].offers[1].version")
+	add("tls.result.hosts.ports.offers.cipher_suite", "none for an accepted offer", func(r *Run) { of(r, 0, 0).CipherSuite = "" }, tlsH0+".ports[0].offers[0].cipher_suite")
+	add("tls.result.hosts.ports.offers.cipher_suite", "a TLS 1.3 suite for an older version", func(r *Run) { of(r, 0, 0).CipherSuite = "TLS_AES_128_GCM_SHA256" }, tlsH0+".ports[0].offers[0].cipher_suite")
+	add("tls.result.hosts.ports.offers.cipher_suite", "not the name of a TLS suite", func(r *Run) { of(r, 0, 0).CipherSuite = "RC4" }, tlsH0+".ports[0].offers[0].cipher_suite")
+	add("tls.result.hosts.ports.offers.cipher_suite", "not ASCII", func(r *Run) { of(r, 0, 0).CipherSuite = "TLS_\u00e9" }, tlsH0+".ports[0].offers[0].cipher_suite")
+	add("tls.result.hosts.ports.offers.cipher_suite", "too long", func(r *Run) { of(r, 0, 0).CipherSuite = "TLS_" + tooLong(maxVersionText) }, tlsH0+".ports[0].offers[0].cipher_suite")
+	add("tls.result.hosts.ports.offers.cipher_suite", "given for an offer that was declined", func(r *Run) { of(r, 0, 1).CipherSuite = "TLS_RSA_WITH_AES_128_CBC_SHA" }, tlsH0+".ports[0].offers[1].cipher_suite")
+
+	// Where the checking of a port or a name ends, nothing is put after it.
+	add("tls.result.hosts.ports.offers.state", "an offer answered after one that was not reached", func(r *Run) {
+		*of(r, 0, 1) = OfferResult{Offer: of(r, 0, 1).Offer, State: OfferNotChecked, Why: "x"}
+	}, tlsH0+".ports[0].offers[2].state")
+	add("tls.result.hosts.ports.offers.state", "an offer answered after one that found no server", func(r *Run) {
+		*of(r, 1, 2) = OfferResult{Offer: of(r, 1, 2).Offer, State: OfferNoAnswer, Why: "x"}
+	}, tlsH1+".ports[0].offers[3].state")
+	addFrom("offers", "tls.result.hosts.ports.offers.state", "an offer put after one that was refused", func(r *Run) {
+		*of(r, 0, 2) = OfferResult{Offer: of(r, 0, 2).Offer, State: OfferDeclinedByAlert, Addr: docAddr}
+	}, tlsH0+".ports[0].offers[2].state")
+	addFrom("offers", "tls.result.hosts.ports.offers.state", "an offer put on the next port after a refusal ended the check of the name", func(r *Run) {
+		o := &r.TLS.Result.Hosts[0].Ports[1].Offers[0]
+		*o = OfferResult{Offer: o.Offer, State: OfferDeclinedByAlert, Addr: docAddr}
+	}, tlsH0+".ports[1].offers[0].state")
+	addFrom("offers", "tls.result.hosts.ports.offers.state", "an offer put after the only one a silent port with no TLS was asked was not answered like a TLS server", func(r *Run) {
+		o := of(r, 2, 1)
+		*o = OfferResult{Offer: o.Offer, State: OfferDeclinedByAlert, Addr: docAddr}
+	}, "tls.result.hosts[2].ports[0].offers[1].state")
+	addFrom("offers", "tls.result.hosts.ports.offers.state", "an offer put on a port after the first found no server", func(r *Run) {
+		o := &r.TLS.Result.Hosts[2].Ports[1].Offers[1]
+		*o = OfferResult{Offer: o.Offer, State: OfferDeclinedByAlert, Addr: docAddr}
+	}, "tls.result.hosts[2].ports[1].offers[1].state")
 	return cs
 }
 
 func TestEveryCorruptionOfARecordIsRefusedAndNamesTheField(t *testing.T) {
-	sources := map[string]Run{"": richRun(t), "liveness": stoppedRun(t, "liveness"), "services": stoppedRun(t, "services")}
+	sources := map[string]Run{"": richRun(t), "liveness": stoppedRun(t, "liveness"), "services": stoppedRun(t, "services"),
+		"tls": stoppedRun(t, "tls"), "offers": offersRun(t)}
 	cs := corruptions()
 	if len(cs) < 200 {
 		t.Fatalf("only %d corruptions: the table has been cut down", len(cs))

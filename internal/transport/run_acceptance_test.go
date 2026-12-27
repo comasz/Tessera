@@ -22,7 +22,10 @@ import (
 // local server standing in for it, or is refused as a closed port is.
 
 func runConfig(f *transport.ProbeFixture, concurrency int) enum.RunConfig {
-	c := enum.RunConfigFrom(f.Settings().Enum)
+	c := enum.RunConfigFrom(f.Settings().Enum, f.Settings().TCP)
+	// The TLS offers have their own tests (see runConfigWithOffers): here the run is
+	// the three steps these tests were written for.
+	c.TLS.Offers = nil
 	c.Liveness.Concurrency, c.Services.Concurrency, c.Web.Concurrency = concurrency, concurrency, concurrency
 	// Two ports a step, so a test of the whole run stays short.
 	c.Services.Ports = []int{22, 443}
