@@ -95,7 +95,7 @@ func TestACheckMustSayWhichStepsItReadsAndEachMustBeOneThatExistsOnce(t *testing
 		{"a known step and a wrong case", []enum.StepName{enum.StepWeb, "Services"}, "not a step of a run"},
 		{"a step twice", []enum.StepName{enum.StepWeb, enum.StepWeb}, "twice"},
 		{"a step twice, apart", []enum.StepName{enum.StepWeb, enum.StepServices, enum.StepWeb}, "twice"},
-		{"four steps", []enum.StepName{enum.StepWeb, enum.StepServices, enum.StepLiveness, "x"}, "more steps than a run has"},
+		{"five steps", []enum.StepName{enum.StepWeb, enum.StepServices, enum.StepLiveness, enum.StepTLS, "x"}, "more steps than a run has"},
 	}
 	for _, c := range cases {
 		ck := newCheck("c")
@@ -231,13 +231,13 @@ func TestEveryStepOfARunHasATierAndNoneIsBelowActiveSafe(t *testing.T) {
 	// The table of what each step was asked at. A step added to a run has to be added
 	// here, and a tier below active-safe for evidence from the network would let a
 	// check call it passive.
-	for _, n := range []enum.StepName{enum.StepLiveness, enum.StepServices, enum.StepWeb} {
+	for _, n := range []enum.StepName{enum.StepLiveness, enum.StepServices, enum.StepWeb, enum.StepTLS} {
 		if needTier[n] != authz.TierActiveSafe {
 			t.Errorf("%s: %s", n, needTier[n])
 		}
 	}
-	if len(needTier) != 3 {
-		t.Errorf("the table holds %d steps, a run has three", len(needTier))
+	if len(needTier) != 4 {
+		t.Errorf("the table holds %d steps, a run has four", len(needTier))
 	}
 }
 

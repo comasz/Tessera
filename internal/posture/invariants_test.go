@@ -105,7 +105,7 @@ func TestOfTheEngineOnlyTheCheckRequestTheTierAndTheReasonsAreUsed(t *testing.T)
 func TestOfTheRunOnlyItsTypesAndStatesAreUsedAndNothingThatAsksOrStores(t *testing.T) {
 	// The types a check reads and the states of a step. No Enumerate, no Decode or
 	// Encode, no prober: a check reads a record and nothing more.
-	want := "CertInfo,EndpointResult,HeaderFact,PortOpen,Result,Run,ServiceResult,Step,StepDone,StepInfo,StepLiveness,StepName,StepOff,StepServices,StepStopped,StepWeb,TLSInfo,WebAnswered,WebPage,WebResult"
+	want := "CertInfo,EndpointResult,HeaderFact,OffersResult,PortOpen,Result,Run,ServiceResult,Step,StepDone,StepInfo,StepLiveness,StepName,StepOff,StepServices,StepStopped,StepTLS,StepWeb,TLSInfo,WebAnswered,WebPage,WebResult"
 	if got := used(t, "enum"); got != want {
 		t.Errorf("uses enum.{%s}, want enum.{%s}", got, want)
 	}

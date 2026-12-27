@@ -126,6 +126,41 @@ func sampleRun(t testing.TB) enum.Run {
 	return run
 }
 
+// sampleRunWithOffers is sampleRun with the offers step on. The step read the two
+// silent open ports of the services step:
+//
+//	a.example.com:443  a handshake completed on it; TLS 1.0 and TLS 1.2 were both accepted
+//	b.example.com:80   silent, with no TLS seen: the first offer was declined by the server
+//	                   closing the connection, so the second was not put
+func sampleRunWithOffers(t testing.TB) enum.Run {
+	t.Helper()
+	run := sampleRun(t)
+	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
+	accepted := func(offer, version, suite string) enum.OfferResult {
+		return enum.OfferResult{Offer: offer, State: enum.OfferAccepted, Addr: addr("192.0.2.10"), Version: version, CipherSuite: suite}
+	}
+	run.TLS = enum.Step[enum.OffersResult]{
+		StepInfo: enum.StepInfo{Name: enum.StepTLS, State: enum.StepDone, StartedAt: at(6), EndedAt: at(7),
+			Audit: enum.AuditCheck{Lines: []enum.AuditLine{{Action: transport.ActionOffer, Asked: 3, Recorded: 3}}}},
+		Result: enum.OffersResult{
+			Hosts: []enum.HostOffers{
+				{Name: "a.example.com", Origin: enum.OriginWarrant, CheckedAt: at(7), Ports: []enum.PortOffers{{Port: 443, TLSSeen: true, Offers: []enum.OfferResult{
+					accepted(settings.TLSOffer10, "TLS 1.0", "TLS_RSA_WITH_AES_128_CBC_SHA"),
+					accepted(settings.TLSOffer12, "TLS 1.2", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256")}}}},
+				{Name: "b.example.com", Origin: enum.OriginDiscovered, Sources: []discovery.Source{discovery.SourceCT}, CheckedAt: at(7), Ports: []enum.PortOffers{{Port: 80, Offers: []enum.OfferResult{
+					{Offer: settings.TLSOffer10, State: enum.OfferDeclinedByClose, Addr: addr("192.0.2.11")},
+					{Offer: settings.TLSOffer12, State: enum.OfferNotChecked, Why: "the server did not answer offer tls-1.0 like a TLS server, so no more offers were put to this port"}}}}},
+			},
+			NoPorts: 0, Offers: 3,
+		},
+	}
+	run.Records, run.EndedAt = 24, at(7)
+	if err := run.Validate(); err != nil {
+		t.Fatalf("the fixture run with offers is not valid: %v", err)
+	}
+	return run
+}
+
 // allNames is the names of sampleRun, sorted.
 var allNames = []string{"a.example.com", "b.example.com", "c.example.com", "gone.example.com"}
 

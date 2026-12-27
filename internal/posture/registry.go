@@ -35,6 +35,7 @@ var needTier = map[enum.StepName]authz.Tier{
 	enum.StepLiveness: authz.TierActiveSafe,
 	enum.StepServices: authz.TierActiveSafe,
 	enum.StepWeb:      authz.TierActiveSafe,
+	enum.StepTLS:      authz.TierActiveSafe,
 }
 
 // Decider is what the registry asks before it calls a check: the engine's
@@ -333,6 +334,8 @@ func stepsOf(run enum.Run, needs []enum.StepName) (missing string, incomplete []
 			s = run.Services.StepInfo
 		case enum.StepWeb:
 			s = run.Web.StepInfo
+		case enum.StepTLS:
+			s = run.TLS.StepInfo
 		}
 		switch s.State {
 		case enum.StepDone:
@@ -367,6 +370,9 @@ func viewOf(run enum.Run, needs []enum.StepName) enum.Run {
 	}
 	if !slices.Contains(needs, enum.StepWeb) {
 		run.Web = enum.Step[enum.WebResult]{}
+	}
+	if !slices.Contains(needs, enum.StepTLS) {
+		run.TLS = enum.Step[enum.OffersResult]{}
 	}
 	return run.Clone()
 }

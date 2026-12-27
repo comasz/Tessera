@@ -238,6 +238,7 @@ func TestACheckThatChangesWhatItReadsChangesNothingForTheOtherChecksOrTheCaller(
 	// The check after it saw the run as it was, and the first saw it as it was too.
 	want := before.Clone()
 	want.Services = enum.Step[enum.ServiceResult]{}
+	want.TLS = enum.Step[enum.OffersResult]{}
 	if !reflect.DeepEqual(after.views[0], want) {
 		t.Error("the second check saw what the first one had done to its copy")
 	}
