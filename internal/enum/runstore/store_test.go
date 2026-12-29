@@ -2,6 +2,7 @@ package runstore
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -58,6 +59,67 @@ func (p *prober) Handshake(context.Context, string, int, transport.HandshakeOpti
 
 func (p *prober) Page(context.Context, string, int, bool) (*transport.Page, error) {
 	return nil, errors.New("not used by this run")
+}
+
+func (p *prober) Offer(context.Context, string, int, string) (*transport.OfferResult, error) {
+	return nil, errors.New("not used by this run")
+}
+
+// tlsProber is a prober for a run of all four steps: every name is live and silent on
+// 443, the handshake completes, and the server takes TLS 1.2 and declines the rest of
+// the offers. It writes the audit records the transport writes.
+type tlsProber struct{ prober }
+
+func (p *tlsProber) Banner(_ context.Context, host string, port int) (*transport.Banner, error) {
+	p.record(transport.ActionBanner, host)
+	return &transport.Banner{Addr: netip.MustParseAddr("192.0.2.1"), Port: uint16(port)}, nil //nolint:gosec // test ports are small
+}
+
+func (p *tlsProber) Handshake(_ context.Context, host string, port int, _ transport.HandshakeOptions) (*transport.Handshake, error) {
+	p.record(transport.ActionHandshake, host)
+	return &transport.Handshake{Addr: netip.MustParseAddr("192.0.2.1"), Port: uint16(port), Version: tls.VersionTLS13, CipherSuite: tls.TLS_AES_128_GCM_SHA256}, nil //nolint:gosec // test ports are small
+}
+
+func (p *tlsProber) Page(_ context.Context, host string, port int, secure bool) (*transport.Page, error) {
+	p.record(transport.ActionGet, host)
+	return &transport.Page{Port: port, Secure: secure, Status: 204, Proto: "HTTP/1.1"}, nil
+}
+
+func (p *tlsProber) Offer(_ context.Context, host string, port int, offer string) (*transport.OfferResult, error) {
+	p.record(transport.ActionOffer, host)
+	r := &transport.OfferResult{Offer: offer, Addr: netip.MustParseAddr("192.0.2.1"), Port: uint16(port), Answer: transport.AnswerDeclinedByAlert} //nolint:gosec // test ports are small
+	if offer == settings.TLSOffer12 {
+		r.Answer, r.Version, r.CipherSuite = transport.AnswerAccepted, tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+	}
+	return r, nil
+}
+
+// anOffersRun is a finished run of all four steps over n names, each with a TLS
+// server on 443.
+func anOffersRun(t testing.TB, warrantID, runID string, at time.Time, n int) enum.Run {
+	t.Helper()
+	p := &tlsProber{prober{
+		bind: transport.Binding{WarrantID: warrantID, RunID: runID, Tier: authz.TierActiveSafe},
+		log:  authz.NewAuditLog(&authz.MemorySink{}),
+	}}
+	var plan enum.Plan
+	for i := range n {
+		plan.Targets = append(plan.Targets, enum.Target{Name: fmt.Sprintf("n%d.example.com", i), Origin: enum.OriginWarrant})
+	}
+	def := settings.Default()
+	cfg := enum.RunConfigFrom(def.Enum, def.TCP)
+	cfg.Liveness.Ports, cfg.Services.Ports = []int{443}, []int{443}
+	cfg.Web.Endpoints = []enum.WebEndpoint{{Port: 443, Secure: true}}
+	cfg.TLS.Offers = []string{settings.TLSOffer10, settings.TLSOffer12, settings.TLSOffer13}
+	cfg.Now = func() time.Time { return at }
+	run, err := enum.Enumerate(t.Context(), p, p.log, plan, cfg)
+	if err != nil {
+		t.Fatalf("the run the test starts from failed: %v", err)
+	}
+	if run.TLS.State != enum.StepDone || run.TLS.Result.Offers != 3*n {
+		t.Fatalf("the offers step did not put its offers: %+v", run.TLS.StepInfo)
+	}
+	return run
 }
 
 // aRun is a finished run of the liveness step alone, under these ids, begun at
@@ -133,6 +195,47 @@ func TestARunIsStoredAndReadBackWhole(t *testing.T) {
 		again, err := s.Get("w-1", "run-1")
 		if err != nil || !reflect.DeepEqual(again, run) {
 			t.Errorf("a change to a returned run reached the store: %v", err)
+		}
+	})
+}
+
+func TestARunWithTheOffersStepIsStoredAndReadBackWhole(t *testing.T) {
+	eachKind(t, func(t *testing.T, mk func(Limits) Store) {
+		s := mk(lim())
+		run := anOffersRun(t, "w-1", "run-1", epoch, 3)
+		if err := s.Put(run); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Get("w-1", "run-1")
+		if err != nil || !reflect.DeepEqual(got, run) {
+			t.Fatalf("the run read back is not the run stored: %v", err)
+		}
+		if len(got.TLS.Result.Hosts) != 3 || got.TLS.Result.Count(enum.OfferAccepted) != 3 {
+			t.Errorf("what the offers found did not come back: %+v", got.TLS.Result)
+		}
+		// What is returned is a copy of every step, the offers included.
+		got.TLS.Result.Hosts[0].Ports[0].Offers[0].Why = "changed"
+		got.TLS.Audit.Lines[0].Asked = 99
+		again, err := s.Get("w-1", "run-1")
+		if err != nil || !reflect.DeepEqual(again, run) {
+			t.Errorf("a change to the offers of a returned run reached the store: %v", err)
+		}
+		if list, err := s.All(); err != nil || len(list) != 1 || !list[0].Consistent || list[0].Records != run.Records {
+			t.Errorf("the summary = %+v, %v", list, err)
+		}
+	})
+}
+
+func TestARunWhoseOffersDisagreeWithItsServicesIsNotStored(t *testing.T) {
+	eachKind(t, func(t *testing.T, mk func(Limits) Store) {
+		s := mk(lim())
+		run := anOffersRun(t, "w-1", "run-1", epoch, 2)
+		run.TLS.Result.Hosts[1].Ports[0].Port = 8443
+		if err := s.Put(run); !errors.Is(err, enum.ErrBadRecord) {
+			t.Fatalf("got %v, want ErrBadRecord", err)
+		}
+		if list, _ := s.All(); len(list) != 0 {
+			t.Errorf("a refused run was listed: %+v", list)
 		}
 	})
 }

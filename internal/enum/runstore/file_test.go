@@ -52,6 +52,10 @@ func TestRunsSurviveClosingAndOpeningTheStoreAgain(t *testing.T) {
 	var runs []enum.Run
 	for i := range 4 {
 		r := aRun(t, "w-1", fmt.Sprintf("run-%d", i), epoch.Add(time.Duration(i)*time.Hour), 1+i)
+		if i == 3 {
+			// One of them has all four steps, the offers among them.
+			r = anOffersRun(t, "w-1", "run-3", epoch.Add(3*time.Hour), 2)
+		}
 		runs = append(runs, r)
 		if err := f.Put(r); err != nil {
 			t.Fatal(err)

@@ -18,6 +18,9 @@ func (r Run) Clone() Run {
 
 	r.Web.Audit = r.Web.Audit.clone()
 	r.Web.Result.Hosts = cloneEach(r.Web.Result.Hosts, HostWeb.clone)
+
+	r.TLS.Audit = r.TLS.Audit.clone()
+	r.TLS.Result.Hosts = cloneEach(r.TLS.Result.Hosts, HostOffers.clone)
 	return r
 }
 
@@ -95,6 +98,17 @@ func (e EndpointResult) clone() EndpointResult {
 func (p WebPage) clone() WebPage {
 	p.Headers = slices.Clone(p.Headers)
 	p.Redirect = clonePart(p.Redirect, RedirectFact.clone)
+	return p
+}
+
+func (h HostOffers) clone() HostOffers {
+	h.Sources = slices.Clone(h.Sources)
+	h.Ports = cloneEach(h.Ports, PortOffers.clone)
+	return h
+}
+
+func (p PortOffers) clone() PortOffers {
+	p.Offers = slices.Clone(p.Offers)
 	return p
 }
 

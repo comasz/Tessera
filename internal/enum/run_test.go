@@ -36,6 +36,7 @@ var doorActions = map[string]string{
 	"banner":    transport.ActionBanner,
 	"handshake": transport.ActionHandshake,
 	"page":      transport.ActionGet,
+	"offer":     transport.ActionOffer,
 }
 
 func (a *auditedProber) Binding() transport.Binding { return a.bind }
@@ -103,6 +104,12 @@ func (a *auditedProber) Page(ctx context.Context, host string, port int, secure 
 	return p, err
 }
 
+func (a *auditedProber) Offer(ctx context.Context, host string, port int, offer string) (*transport.OfferResult, error) {
+	r, err := a.fakeProber.Offer(ctx, host, port, offer)
+	a.write(ctx, call{kind: "offer", host: host, port: port, offer: offer}, err)
+	return r, err
+}
+
 // runEnv is a prober, its audit log and a run's configuration.
 type runEnv struct {
 	t    testing.TB
@@ -165,6 +172,8 @@ func sequence(cs []call) string {
 				scheme = "https"
 			}
 			out[i] = fmt.Sprintf("page %s://%s:%d", scheme, c.host, c.port)
+		case "offer":
+			out[i] = fmt.Sprintf("offer %s:%d %s", c.host, c.port, c.offer)
 		default:
 			out[i] = fmt.Sprintf("%s %s:%d", c.kind, c.host, c.port)
 		}
@@ -903,11 +912,13 @@ func TestTheLedgerHandsEveryCallOnUnchangedAndReturnsWhatCameBack(t *testing.T) 
 	ban := &transport.Banner{Port: 7}
 	hs := &transport.Handshake{Port: 8}
 	pg := &transport.Page{Status: 204}
+	of := &transport.OfferResult{Offer: "tls-1.1"}
 	fp := &fakeProber{
 		resolve:   func(context.Context, string) (*transport.Resolution, error) { return res, sentinel },
 		banner:    func(context.Context, string, int) (*transport.Banner, error) { return ban, sentinel },
 		handshake: func(context.Context, string, int) (*transport.Handshake, error) { return hs, sentinel },
 		page:      func(context.Context, string, int, bool) (*transport.Page, error) { return pg, sentinel },
+		offer:     func(context.Context, string, int, string) (*transport.OfferResult, error) { return of, sentinel },
 	}
 	l := &ledger{p: fp}
 	type keyT struct{}
@@ -918,20 +929,21 @@ func TestTheLedgerHandsEveryCallOnUnchangedAndReturnsWhatCameBack(t *testing.T) 
 	gotB, errB := l.Banner(ctx, "b.example.com", 25)
 	gotH, errH := l.Handshake(ctx, "h.example.com", 993, opts)
 	gotP, errP := l.Page(ctx, "p.example.com", 8443, true)
-	if gotR != res || gotB != ban || gotH != hs || gotP != pg {
+	gotO, errO := l.Offer(ctx, "o.example.com", 8443, "tls-1.1")
+	if gotR != res || gotB != ban || gotH != hs || gotP != pg || gotO != of {
 		t.Error("an answer was replaced on its way through")
 	}
-	for i, err := range []error{errR, errB, errH, errP} {
+	for i, err := range []error{errR, errB, errH, errP, errO} {
 		if err != sentinel { //nolint:errorlint // identity is the point: the error must not be wrapped
 			t.Errorf("error %d = %v, want the prober's own error, unwrapped", i, err)
 		}
 	}
-	want := "resolve r.example.com; banner b.example.com:25; handshake h.example.com:993; page https://p.example.com:8443"
+	want := "resolve r.example.com; banner b.example.com:25; handshake h.example.com:993; page https://p.example.com:8443; offer o.example.com:8443 tls-1.1"
 	if got := sequence(fp.all()); got != want {
 		t.Errorf("the prober was asked\n  %s\nwant\n  %s", got, want)
 	}
 	c := l.counts()
-	if c.asked != [doorCount]int{1, 1, 1, 1} {
+	if c.asked != [doorCount]int{1, 1, 1, 1, 1} {
 		t.Errorf("asked = %v", c.asked)
 	}
 }
@@ -1152,7 +1164,7 @@ func TestAPlanBuiltFromAScopeIsAskedAboutOnlyWhereTheScopeCovers(t *testing.T) {
 
 func TestTheRunConfigurationComesFromTheSettingsAndSharesOneClock(t *testing.T) {
 	s := settings.Default().Enum
-	cfg := RunConfigFrom(s)
+	cfg := RunConfigFrom(s, settings.Default().TCP)
 	if err := cfg.validate(); err != nil {
 		t.Fatalf("the default settings give a run that is refused: %v", err)
 	}
@@ -1166,27 +1178,29 @@ func TestTheRunConfigurationComesFromTheSettingsAndSharesOneClock(t *testing.T) 
 	cfg.Now = func() time.Time { return tick }
 	cfg.Web.Now = func() time.Time { return own }
 	c := cfg.clocked()
-	if !c.Liveness.Now().Equal(tick) || !c.Services.Now().Equal(tick) || !c.Web.Now().Equal(own) {
+	if !c.Liveness.Now().Equal(tick) || !c.Services.Now().Equal(tick) || !c.Web.Now().Equal(own) || !c.TLS.Now().Equal(tick) {
 		t.Error("a step with no clock must take the run's, and a step with its own must keep it")
 	}
 	if cfg.Liveness.Now != nil {
 		t.Error("clocked changed the configuration it was called on")
 	}
-	if got := (RunConfig{}).clocked(); got.Now == nil || got.Liveness.Now == nil || got.Services.Now == nil || got.Web.Now == nil {
+	if got := (RunConfig{}).clocked(); got.Now == nil || got.Liveness.Now == nil || got.Services.Now == nil || got.Web.Now == nil || got.TLS.Now == nil {
 		t.Error("the zero configuration has a step with no clock")
 	}
 }
 
 func TestEveryDefaultStepIsOnAndTheStepsAreNamedForTheSettingsThatSwitchThemOff(t *testing.T) {
-	cfg := RunConfigFrom(settings.Default().Enum)
-	if !cfg.livenessOn() || !cfg.servicesOn() || !cfg.webOn() {
+	def := settings.Default()
+	cfg := RunConfigFrom(def.Enum, def.TCP)
+	if !cfg.livenessOn() || !cfg.servicesOn() || !cfg.webOn() || !cfg.tlsOn() {
 		t.Error("a default run has a step off")
 	}
-	off := settings.Default().Enum
+	off, offers := def.Enum, def.TCP
 	off.LivenessPorts, off.ServicePorts, off.HTTPSPorts, off.HTTPPorts = nil, nil, nil, nil
-	cfg = RunConfigFrom(off)
-	if cfg.livenessOn() || cfg.servicesOn() || cfg.webOn() {
-		t.Error("emptying the port lists left a step on")
+	offers.TLSOffers = nil
+	cfg = RunConfigFrom(off, offers)
+	if cfg.livenessOn() || cfg.servicesOn() || cfg.webOn() || cfg.tlsOn() {
+		t.Error("emptying the port lists and the list of offers left a step on")
 	}
 	if err := cfg.validate(); err != nil {
 		t.Errorf("a configuration with every step off is refused: %v", err)
@@ -1224,6 +1238,7 @@ func TestTheLedgerNotesAnAskTurnedAwayAtTheDoorItWasMadeAt(t *testing.T) {
 		banner:    func(context.Context, string, int) (*transport.Banner, error) { return nil, away },
 		handshake: func(context.Context, string, int) (*transport.Handshake, error) { return nil, away },
 		page:      func(context.Context, string, int, bool) (*transport.Page, error) { return nil, away },
+		offer:     func(context.Context, string, int, string) (*transport.OfferResult, error) { return nil, away },
 	}
 	l := &ledger{p: fp}
 	ctx := t.Context()
@@ -1236,6 +1251,7 @@ func TestTheLedgerNotesAnAskTurnedAwayAtTheDoorItWasMadeAt(t *testing.T) {
 		{"banner", func() { _, _ = l.Banner(ctx, "b.example.com", 25) }, doorBanner},
 		{"handshake", func() { _, _ = l.Handshake(ctx, "h.example.com", 993, transport.HandshakeOptions{}) }, doorHandshake},
 		{"page", func() { _, _ = l.Page(ctx, "p.example.com", 443, true) }, doorPage},
+		{"offer", func() { _, _ = l.Offer(ctx, "o.example.com", 443, "tls-1.0") }, doorOffer},
 	}
 	var want ledgerCounts
 	for _, st := range steps {

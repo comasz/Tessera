@@ -133,7 +133,8 @@ func TestARunWithEverythingOffSkipsEveryCheck(t *testing.T) {
 	run := enum.Run{ID: "run-1", WarrantID: "w-1", Tier: authz.TierActiveSafe, StartedAt: base, EndedAt: base, State: enum.RunComplete,
 		Liveness: enum.Step[enum.Result]{StepInfo: off(enum.StepLiveness)},
 		Services: enum.Step[enum.ServiceResult]{StepInfo: off(enum.StepServices)},
-		Web:      enum.Step[enum.WebResult]{StepInfo: off(enum.StepWeb)}}
+		Web:      enum.Step[enum.WebResult]{StepInfo: off(enum.StepWeb)},
+		TLS:      enum.Step[enum.OffersResult]{StepInfo: off(enum.StepTLS)}}
 	dec := &fakeDecider{}
 	rep, err := newRegistry(t, dec, newCheck("a", enum.StepLiveness), newCheck("b", enum.StepWeb)).Run(t.Context(), run)
 	if err != nil || states(rep) != "a=skipped b=skipped" || len(dec.requests()) != 0 {
@@ -237,6 +238,7 @@ func TestACheckThatChangesWhatItReadsChangesNothingForTheOtherChecksOrTheCaller(
 	// The check after it saw the run as it was, and the first saw it as it was too.
 	want := before.Clone()
 	want.Services = enum.Step[enum.ServiceResult]{}
+	want.TLS = enum.Step[enum.OffersResult]{}
 	if !reflect.DeepEqual(after.views[0], want) {
 		t.Error("the second check saw what the first one had done to its copy")
 	}

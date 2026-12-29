@@ -99,7 +99,7 @@ func TestOfTheTransportOnlyTheProberAndItsAnswersAreUsed(t *testing.T) {
 	// and Binding is how a prober says which warrant and run it was bound to. The
 	// three answers are the ones a server gives an offer, and OfferResult is the
 	// answer that holds one.
-	want := "ActionBanner,ActionGet,ActionHandshake,ActionResolve,AnswerAccepted,AnswerDeclinedByAlert,AnswerDeclinedByClose,Banner,Binding,ErrInvalidRequest,ErrNoConnection,ErrNoSuchHost,ErrRateLimited,ErrRefused,Handshake,HandshakeOptions,OfferResult,Page,Prober,Redirect,Resolution"
+	want := "ActionBanner,ActionGet,ActionHandshake,ActionOffer,ActionResolve,AnswerAccepted,AnswerDeclinedByAlert,AnswerDeclinedByClose,Banner,Binding,ErrInvalidRequest,ErrNoConnection,ErrNoSuchHost,ErrRateLimited,ErrRefused,Handshake,HandshakeOptions,OfferResult,Page,Prober,Redirect,Resolution"
 	if got := strings.Join(used(t, "transport"), ","); got != want {
 		t.Errorf("uses transport.{%s}, want transport.{%s}", got, want)
 	}
@@ -627,11 +627,11 @@ func funcDecl(t *testing.T, f *ast.File, recv, name string) *ast.FuncDecl {
 
 func TestTheLedgerPassesEveryCallThroughWithTheArgumentsItWasGiven(t *testing.T) {
 	// The ledger counts what a step asks at the prober's door and must not change
-	// it. Each of its four methods makes one call, to the method of the same name
+	// it. Each of its five methods makes one call, to the method of the same name
 	// on the prober it wraps, with its own parameters in the order it received
 	// them, and returns what came back. Nothing else in run.go calls the prober.
 	f := runSource(t)
-	for _, name := range []string{"Resolve", "Banner", "Handshake", "Page"} {
+	for _, name := range []string{"Resolve", "Banner", "Handshake", "Page", "Offer"} {
 		fn := funcDecl(t, f, "*ledger", name)
 		var params []string
 		for _, p := range fn.Type.Params.List {
@@ -662,7 +662,7 @@ func TestTheLedgerPassesEveryCallThroughWithTheArgumentsItWasGiven(t *testing.T)
 			t.Errorf("ledger.%s passes (%s) on, want its own parameters (%s)", name, strings.Join(args, ", "), strings.Join(params, ", "))
 		}
 	}
-	// And nowhere else in run.go is any of the four called.
+	// And nowhere else in run.go is any of the five called.
 	ast.Inspect(f, func(n ast.Node) bool {
 		fn, ok := n.(*ast.FuncDecl)
 		if !ok {
@@ -673,7 +673,7 @@ func TestTheLedgerPassesEveryCallThroughWithTheArgumentsItWasGiven(t *testing.T)
 			if c, ok := m.(*ast.CallExpr); ok {
 				if sel, ok := c.Fun.(*ast.SelectorExpr); ok {
 					switch sel.Sel.Name {
-					case "Resolve", "Banner", "Handshake", "Page":
+					case "Resolve", "Banner", "Handshake", "Page", "Offer":
 						if !isLedgerMethod || fn.Name.Name != sel.Sel.Name {
 							t.Errorf("%s calls %s outside the ledger's own method", fn.Name.Name, sel.Sel.Name)
 						}
@@ -688,8 +688,9 @@ func TestTheLedgerPassesEveryCallThroughWithTheArgumentsItWasGiven(t *testing.T)
 
 func TestTheRunCallsEachStepOnceInOrderAndHandsOnTheLivenessResultWhole(t *testing.T) {
 	// The steps are called from Enumerate, once each, in the order liveness,
-	// services, web; the two later ones are given the liveness result as it is,
-	// and the ledger in place of the prober.
+	// services, web, tls; the two after liveness are given the liveness result as
+	// it is and the last the services result as it is, and each the ledger in
+	// place of the prober.
 	fn := funcDecl(t, runSource(t), "", "Enumerate")
 	want := []struct {
 		fn   string
@@ -698,6 +699,7 @@ func TestTheRunCallsEachStepOnceInOrderAndHandsOnTheLivenessResultWhole(t *testi
 		{"CheckLiveness", "ctx,d,plan,cfg.Liveness"},
 		{"DetectServices", "ctx,d,run.Liveness.Result,cfg.Services"},
 		{"ReadWeb", "ctx,d,run.Liveness.Result,cfg.Web"},
+		{"PutOffers", "ctx,d,run.Services.Result,cfg.TLS"},
 	}
 	var seen []string
 	pos := map[string]token.Pos{}
@@ -724,11 +726,11 @@ func TestTheRunCallsEachStepOnceInOrderAndHandsOnTheLivenessResultWhole(t *testi
 		}
 		return true
 	})
-	if len(seen) != 3 {
+	if len(seen) != 4 {
 		t.Fatalf("Enumerate calls the steps %v, want each exactly once", seen)
 	}
-	if pos["CheckLiveness"] >= pos["DetectServices"] || pos["DetectServices"] >= pos["ReadWeb"] {
-		t.Error("the steps are not written in the order liveness, services, web")
+	if pos["CheckLiveness"] >= pos["DetectServices"] || pos["DetectServices"] >= pos["ReadWeb"] || pos["ReadWeb"] >= pos["PutOffers"] {
+		t.Error("the steps are not written in the order liveness, services, web, tls")
 	}
 }
 

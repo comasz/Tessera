@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -147,6 +148,44 @@ func (r OffersResult) Count(s OfferState) int {
 		}
 	}
 	return n
+}
+
+// versionsOf lists the version words an accepted offer may report, by offer: a
+// version offer is accepted at that version, and a family of weak suites at any
+// of the three versions it is offered at. They are words and not the tls
+// package's constants, so that the record is checked by what it says and not by
+// what a library calls things.
+var versionsOf = map[string][]string{
+	settings.TLSOffer10:     {"TLS 1.0"},
+	settings.TLSOffer11:     {"TLS 1.1"},
+	settings.TLSOffer12:     {"TLS 1.2"},
+	settings.TLSOffer13:     {"TLS 1.3"},
+	settings.TLSOfferRC4:    {"TLS 1.0", "TLS 1.1", "TLS 1.2"},
+	settings.TLSOffer3DES:   {"TLS 1.0", "TLS 1.1", "TLS 1.2"},
+	settings.TLSOfferRSAKex: {"TLS 1.0", "TLS 1.1", "TLS 1.2"},
+}
+
+// tls13Suites are the only cipher suites TLS 1.3 has. They are the ones an
+// accepted TLS 1.3 offer reports, and the ones no earlier version reports.
+var tls13Suites = []string{"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"}
+
+// suiteFits says whether a cipher suite, by its standard name, is one a server
+// can have chosen when it accepted the offer. A weak family is told by its name
+// (RC4, Triple DES, a key exchange that is plain RSA), so a suite added to a family
+// later is still told as one of it. The versions up to 1.2 take any suite that is
+// not one of TLS 1.3's.
+func suiteFits(offer, suite string) bool {
+	switch offer {
+	case settings.TLSOffer13:
+		return slices.Contains(tls13Suites, suite)
+	case settings.TLSOfferRC4:
+		return strings.HasPrefix(suite, "TLS_") && strings.Contains(suite, "_RC4_")
+	case settings.TLSOffer3DES:
+		return strings.HasPrefix(suite, "TLS_") && strings.Contains(suite, "_3DES_")
+	case settings.TLSOfferRSAKex:
+		return strings.HasPrefix(suite, "TLS_RSA_WITH_")
+	}
+	return strings.HasPrefix(suite, "TLS_") && !slices.Contains(tls13Suites, suite)
 }
 
 // OfferConfig bounds a TLS offers run. Every field comes from the settings (see
@@ -515,6 +554,13 @@ func (o *offerer) putOne(ctx context.Context, name string, port int, offer strin
 	}
 	switch a.Answer {
 	case transport.AnswerAccepted:
+		// A server can only choose from what the offer held. An answer that names
+		// another version or suite is not an answer to this offer, and is not read as
+		// one that was accepted, whatever put it there.
+		if !slices.Contains(versionsOf[offer], a.VersionName()) || !suiteFits(offer, a.CipherSuiteName()) {
+			res.State, res.Why = OfferFailed, "the transport reported a version or a cipher suite that this offer does not hold"
+			return res, reachNone
+		}
 		res.State = OfferAccepted
 		res.Version = plainN(a.VersionName(), maxNameText)
 		res.CipherSuite = plainN(a.CipherSuiteName(), maxNameText)
