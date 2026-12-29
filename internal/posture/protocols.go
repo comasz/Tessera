@@ -201,6 +201,9 @@ func (j *portJudge) accepted(prefer string, fits func(enum.OfferResult) bool) (e
 	return enum.OfferResult{}, false
 }
 
+// anyOffer fits every offer: with it, accepted finds the first one that was accepted.
+func anyOffer(enum.OfferResult) bool { return true }
+
 // shown lists the facts of an accepted offer: the ones the caller names first, in
 // the order it gives them, then the offer and the address that answered it.
 func (j *portJudge) shown(o enum.OfferResult, first ...string) []Fact {
@@ -260,7 +263,7 @@ func (j *portJudge) usualDidNotComplete() {
 	if j.port.TLSSeen {
 		return
 	}
-	o, ok := j.accepted("", func(enum.OfferResult) bool { return true })
+	o, ok := j.accepted("", anyOffer)
 	if !ok {
 		return
 	}
@@ -282,8 +285,11 @@ func (j *portJudge) versionsAgainstEachOther() {
 	d12, d13 := j.named[settings.TLSOffer12], j.named[settings.TLSOffer13]
 	legacy := seen[versionTLS10] || seen[versionTLS11]
 	switch {
-	case !j.port.TLSSeen && legacy && !seen[versionTLS12] && !seen[versionTLS13] && declined(d12) && declined(d13):
-		o, _ := j.accepted("", func(o enum.OfferResult) bool { return o.Version == versionTLS10 || o.Version == versionTLS11 })
+	// Only older versions: none of TLS 1.2 or 1.3 was taken through any offer, and the service
+	// run's own handshake did not take one either. That handshake cannot give less than
+	// TLS 1.2, so a port where one completed has it in seen and is left out here.
+	case legacy && !seen[versionTLS12] && !seen[versionTLS13] && declined(d12) && declined(d13):
+		o, _ := j.accepted("", anyOffer)
 		facts := []Fact{
 			j.offerFact("Offer "+settings.TLSOffer13, answerWords(d13)),
 			j.offerFact("Offer "+settings.TLSOffer12, answerWords(d12)),
@@ -345,17 +351,12 @@ func (j *portJudge) whereTLS12() string {
 	return versionTLS12 + " (the handshake of the service run)"
 }
 
-// answerWords says how an offer was answered.
+// answerWords says how an offer was declined. It is only asked of offers that were.
 func answerWords(o enum.OfferResult) string {
-	switch o.State {
-	case enum.OfferAccepted:
-		return "accepted"
-	case enum.OfferDeclinedByAlert:
-		return "declined with a TLS alert"
-	case enum.OfferDeclinedByClose:
+	if closed(o) {
 		return "declined by closing the connection"
 	}
-	return "not answered"
+	return "declined with a TLS alert"
 }
 
 // protocolNote is the fixed wording of one observation. Tessera writes every

@@ -1,10 +1,12 @@
 package posture
 
 import (
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/comasz/tessera/internal/authz"
 	"github.com/comasz/tessera/internal/enum"
@@ -699,5 +701,221 @@ func TestExaminingARunIsPureAndGivesTheSameAnswerTwice(t *testing.T) {
 	a.Notes[0].Evidence[0].Value = "changed"
 	if b.Notes[0].Evidence[0].Value == "changed" {
 		t.Error("two outcomes share a list of facts")
+	}
+}
+
+func TestAServerThatIsNotAnAcceptanceDoesNotCountAsHavingTakenAVersion(t *testing.T) {
+	// A declined offer that holds a version (a record does not, but a check does not
+	// rely on that) has not taken it: a server that declined TLS 1.2 and 1.3 is still
+	// one that took only older versions.
+	odd := func(o enum.OfferResult, version string) enum.OfferResult { o.Version = version; return o }
+	offers := prWith(prModern(), prAccept(settings.TLSOffer10, "TLS 1.0", suiteECDHECBC),
+		odd(prAlert(settings.TLSOffer12), "TLS 1.2"), odd(prShut(settings.TLSOffer13), "TLS 1.3"), odd(prAlert(settings.TLSOfferRC4), "TLS 1.2"))
+	wantTitles(t, examineProtocols(t, prRun(nil, offers)), titleTLS10, titleUsual, titleOnlyOlder)
+	// And the other way: a declined offer that holds TLS 1.0 is no legacy server.
+	declinedOnly := prWith(prModern(), odd(prAlert(settings.TLSOffer10), "TLS 1.0"), odd(prAlert(settings.TLSOffer12), "TLS 1.0"), prAlert(settings.TLSOffer13))
+	if out := examineProtocols(t, prRun(nil, declinedOnly)); len(out.Notes) != 0 {
+		t.Errorf("a declined offer made notes: %q", titlesOf(out))
+	}
+}
+
+func TestANameOrPortListedTwiceIsJudgedOncePerPortAndTheOutputIsStillKept(t *testing.T) {
+	// The registry refuses the whole output of a check that repeats a note, so a
+	// record that lists a name twice (it should not) must not make the check repeat one.
+	offers := prWith(prModern(), prAccept(settings.TLSOffer10, "TLS 1.0", suiteECDHECBC))
+	run := prRun(prUsual("TLS 1.3"), offers)
+	run.TLS.Result.Hosts = append(run.TLS.Result.Hosts, run.TLS.Result.Hosts[0])
+	run.TLS.Result.Hosts[1].Ports = append(run.TLS.Result.Hosts[1].Ports, run.TLS.Result.Hosts[1].Ports[0])
+	check := newProtocolCheck(t)
+	out, err := check.Examine(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTitles(t, out, titleTLS10)
+	if _, _, err := accept(check.Declare(), testLimits(), run, out); err != nil {
+		t.Errorf("the registry would refuse the output: %v", err)
+	}
+	// Every copy of the port was looked at, though: it is counted for each.
+	if out.Examined != 3 {
+		t.Errorf("examined %d", out.Examined)
+	}
+}
+
+func TestTheTimeTheNameWasCheckedIsTheLastFactAndIsLeftOutWhenTheRunHasNone(t *testing.T) {
+	offers := prWith(prModern(), prAccept(settings.TLSOffer10, "TLS 1.0", suiteECDHECBC))
+	run := prRun(prUsual("TLS 1.3"), offers)
+	n := noteTitled(t, examineProtocols(t, run), titleTLS10)
+	if last := n.Evidence[len(n.Evidence)-1]; last != (Fact{enum.StepTLS, "Checked at", "2026-12-24T10:00:00Z"}) {
+		t.Errorf("last fact %+v", last)
+	}
+	run.TLS.Result.Hosts[0].CheckedAt = time.Time{}
+	n = noteTitled(t, examineProtocols(t, run), titleTLS10)
+	for _, f := range n.Evidence {
+		if f.Label == "Checked at" {
+			t.Errorf("a time that the run does not hold was given: %+v", f)
+		}
+	}
+	// The time is shown in UTC whatever zone the record's value carries.
+	run.TLS.Result.Hosts[0].CheckedAt = checkedAt.In(time.FixedZone("x", 5*3600))
+	n = noteTitled(t, examineProtocols(t, run), titleTLS10)
+	if last := n.Evidence[len(n.Evidence)-1]; last.Value != "2026-12-24T10:00:00Z" {
+		t.Errorf("last fact %+v", last)
+	}
+}
+
+func TestALimitOnEvidenceKeepsTheFirstFactsInOrderAndNeverMoreThanTheLimit(t *testing.T) {
+	// Every note, at every limit, is the first facts of the same note at the highest.
+	offers := map[string][]enum.OfferResult{
+		titleTLS10:     prWith(prModern(), prAccept(settings.TLSOffer10, "TLS 1.0", suiteECDHECBC)),
+		titleRC4:       prWith(prModern(), prAccept(settings.TLSOfferRC4, "TLS 1.2", suiteRC4)),
+		titleOnlyOlder: prWith(prModern(), prAccept(settings.TLSOffer10, "TLS 1.0", suiteECDHECBC), prAlert(settings.TLSOffer12), prAlert(settings.TLSOffer13)),
+		titleNo13:      prWith(prModern(), prAlert(settings.TLSOffer13)),
+	}
+	for title, o := range offers {
+		usual := prUsual("TLS 1.3")
+		if title == titleOnlyOlder {
+			usual = nil
+		}
+		if title == titleNo13 {
+			usual = prUsual("TLS 1.2")
+		}
+		full := noteTitled(t, examineProtocols(t, prRun(usual, o)), title).Evidence
+		for limit := 1; limit <= len(full)+2; limit++ {
+			c, err := NewTLSProtocols(ProtocolConfig{MaxEvidence: limit, MaxFactChars: 512})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := c.Examine(prRun(usual, o))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := full[:min(limit, len(full))]
+			if got := noteTitled(t, out, title).Evidence; !slices.Equal(got, want) {
+				t.Errorf("%s at a limit of %d: %+v, want %+v", title, limit, got, want)
+			}
+		}
+	}
+}
+
+func TestAnAnswerWithNoAddressIsKeptWithoutAFactAboutWhereItCameFrom(t *testing.T) {
+	// A record gives every answer an address; if one did not, the fact is left out and
+	// the answer is not counted as coming from a second server.
+	noAddr := prAccept(settings.TLSOffer10, "TLS 1.0", suiteECDHECBC)
+	noAddr.Addr = netip.Addr{}
+	n := noteTitled(t, examineProtocols(t, prRun(prUsual("TLS 1.3"), prWith(prModern(), noAddr))), titleTLS10)
+	for _, f := range n.Evidence {
+		if f.Label == "Answered from" {
+			t.Errorf("a fact about an address the record does not hold: %+v", f)
+		}
+	}
+	if len(n.Evidence) != 4 || n.Evidence[0].Label != "Version negotiated" {
+		t.Errorf("evidence %+v", n.Evidence)
+	}
+}
+
+func TestOnlyAnAlertOrACloseIsADeclineAndOnlyAnAcceptanceOrADeclineIsAnAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		state                      enum.OfferState
+		answers, declines, isClose bool
+	}{
+		{enum.OfferAccepted, true, false, false},
+		{enum.OfferDeclinedByAlert, true, true, false},
+		{enum.OfferDeclinedByClose, true, true, true},
+		{enum.OfferNoAnswer, false, false, false},
+		{enum.OfferRefused, false, false, false},
+		{enum.OfferFailed, false, false, false},
+		{enum.OfferNotChecked, false, false, false},
+		{"", false, false, false},
+		{"declined", false, false, false},
+	} {
+		o := enum.OfferResult{State: tc.state}
+		if answered(o) != tc.answers || declined(o) != tc.declines || closed(o) != tc.isClose {
+			t.Errorf("%q: answered %v, declined %v, closed %v", tc.state, answered(o), declined(o), closed(o))
+		}
+	}
+}
+
+func TestTheHandshakeOfTheServiceRunIsTakenOnlyFromAnOpenPortThatHoldsOne(t *testing.T) {
+	first, second := prUsual("TLS 1.2"), prUsual("TLS 1.3")
+	port := func(n int, state enum.PortState, svc *enum.Service) enum.PortResult {
+		return enum.PortResult{Port: n, State: state, Service: svc}
+	}
+	res := enum.ServiceResult{Hosts: []enum.HostServices{
+		{Name: "a.example.com", Ports: []enum.PortResult{
+			port(443, enum.PortOpen, &enum.Service{TLS: first}),
+			port(444, enum.PortNoAnswer, &enum.Service{TLS: first}), // not open: nothing to read
+			port(445, enum.PortOpen, nil),
+			port(446, enum.PortOpen, &enum.Service{}),
+			// A port listed twice: the first handshake is the one read, even when an
+			// earlier listing held none.
+			port(447, enum.PortOpen, &enum.Service{}),
+			port(447, enum.PortOpen, &enum.Service{TLS: first}),
+			port(447, enum.PortOpen, &enum.Service{TLS: second}),
+			port(443, enum.PortOpen, &enum.Service{TLS: second}),
+		}},
+		{Name: "b.example.com", Ports: []enum.PortResult{port(443, enum.PortOpen, &enum.Service{TLS: second})}},
+	}}
+	got := usualHandshakes(res)
+	want := map[usualKey]*enum.TLSInfo{{"a.example.com", 443}: first, {"a.example.com", 447}: first, {"b.example.com", 443}: second}
+	if len(got) != len(want) {
+		t.Fatalf("got %d handshakes: %v", len(got), got)
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Errorf("%v: got %+v, want %+v", k, got[k], w)
+		}
+	}
+}
+
+func TestTheOfferMadeForAVersionIsTheEvidenceOnlyIfItShowedTheVersion(t *testing.T) {
+	// A record gives the offer of TLS 1.0 only a handshake at TLS 1.0, but the check
+	// does not rely on that: when the offer made for a version holds another one, it
+	// is not the evidence, and the one that did show the version is.
+	wrong := prAccept(settings.TLSOffer10, "TLS 1.2", suiteECDHECBC)
+	offers := prWith(prModern(), wrong, prAccept(settings.TLSOfferRC4, "TLS 1.0", suiteRC4))
+	n := noteTitled(t, examineProtocols(t, prRun(prUsual("TLS 1.3"), offers)), titleTLS10)
+	if !slices.Contains(n.Evidence, Fact{enum.StepTLS, "Offer", settings.TLSOfferRC4}) {
+		t.Errorf("evidence %+v", n.Evidence)
+	}
+	// Likewise a family offer that was accepted at a suite outside the family.
+	offers = prWith(prModern(), prAccept(settings.TLSOfferRC4, "TLS 1.2", suiteGCM), prAccept(settings.TLSOffer12, "TLS 1.2", suiteRC4))
+	n = noteTitled(t, examineProtocols(t, prRun(prUsual("TLS 1.3"), offers)), titleRC4)
+	if !slices.Contains(n.Evidence, Fact{enum.StepTLS, "Offer", settings.TLSOffer12}) {
+		t.Errorf("evidence %+v", n.Evidence)
+	}
+}
+
+func TestWhenSeveralOffersWereAcceptedTheFirstInTheOrderTheyWerePutIsTheEvidence(t *testing.T) {
+	// Where no one offer is the one that matters, the evidence is the first accepted.
+	legacy := prWith(prModern(),
+		prAccept(settings.TLSOffer10, "TLS 1.0", suiteECDHECBC), prAccept(settings.TLSOffer11, "TLS 1.1", suiteECDHECBC),
+		prAlert(settings.TLSOffer12), prAlert(settings.TLSOffer13),
+		prAccept(settings.TLSOfferRC4, "TLS 1.1", suiteRC4))
+	out := examineProtocols(t, prRun(nil, legacy))
+	if n := noteTitled(t, out, titleUsual); !slices.Contains(n.Evidence, Fact{enum.StepTLS, "Offer", settings.TLSOffer10}) || slices.Contains(n.Evidence, Fact{enum.StepTLS, "Offer", settings.TLSOfferRC4}) {
+		t.Errorf("usual: %+v", n.Evidence)
+	}
+	if n := noteTitled(t, out, titleOnlyOlder); !slices.Contains(n.Evidence, Fact{enum.StepTLS, "Accepted at", "TLS 1.0 (offer tls-1.0)"}) {
+		t.Errorf("only older: %+v", n.Evidence)
+	}
+}
+
+func TestAServerThatTookOnlyTLS11IsOneThatTookOnlyOlderVersions(t *testing.T) {
+	only11 := prWith(prModern(), prAccept(settings.TLSOffer11, "TLS 1.1", suiteECDHECBC), prAlert(settings.TLSOffer12), prAlert(settings.TLSOffer13))
+	out := examineProtocols(t, prRun(nil, only11))
+	wantTitles(t, out, titleTLS11, titleUsual, titleOnlyOlder)
+	if n := noteTitled(t, out, titleOnlyOlder); !slices.Contains(n.Evidence, Fact{enum.StepTLS, "Accepted at", "TLS 1.1 (offer tls-1.1)"}) {
+		t.Errorf("evidence %+v", n.Evidence)
+	}
+}
+
+func TestTLS12SeenThroughAnOldOfferIsNotCreditedToTheFirstOfferThatWasAccepted(t *testing.T) {
+	// The first accepted offer is an old one. The version the claim names was seen
+	// through the family offer, and the evidence must say that one.
+	offers := prWith(prModern(), prAccept(settings.TLSOffer10, "TLS 1.0", suiteECDHECBC),
+		prAlert(settings.TLSOffer12), prAlert(settings.TLSOffer13), prAccept(settings.TLSOfferRC4, "TLS 1.2", suiteRC4))
+	n := noteTitled(t, examineProtocols(t, prRun(nil, offers)), titleNo13)
+	if n.Evidence[1] != (Fact{enum.StepTLS, "Accepted at", "TLS 1.2 (offer suites-rc4)"}) {
+		t.Errorf("evidence %+v", n.Evidence)
 	}
 }
