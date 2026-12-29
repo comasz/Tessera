@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -577,6 +578,113 @@ func TestAServerThatEndsTheConnectionDeclinesByClosing(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// resetDial is what the dial of one address says when the server accepted the
+// connection and reset it before the dial returned.
+func resetDial(address string) error {
+	return &net.OpError{Op: "dial", Net: "tcp", Addr: net.TCPAddrFromAddrPort(netip.MustParseAddrPort(address)),
+		Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNRESET}}
+}
+
+// textAddr is a network address that says itself exactly as it was given, so that a
+// form a net.TCPAddr would write another way (an IPv4 address in its IPv6 form) can
+// be tried.
+type textAddr string
+
+func (a textAddr) Network() string { return "tcp" }
+func (a textAddr) String() string  { return string(a) }
+
+func TestAResetWhileTheConnectionIsOpenedIsToldFromAClosedPortAndFromARefusal(t *testing.T) {
+	closedPort := &net.OpError{Op: "dial", Net: "tcp", Addr: net.TCPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.7:443")),
+		Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}
+	for name, tc := range map[string]struct {
+		err  error
+		want string // the address that reset, or "" for none
+	}{
+		"a reset by the server":           {resetDial("192.0.2.7:443"), "192.0.2.7:443"},
+		"the same, wrapped by the caller": {fmt.Errorf("wrapped: %w", resetDial("192.0.2.7:443")), "192.0.2.7:443"},
+		"an address in its mapped form": {&net.OpError{Op: "dial", Net: "tcp", Addr: textAddr("[::ffff:192.0.2.7]:443"),
+			Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNRESET}}, "192.0.2.7:443"},
+		"an IPv6 address":                              {resetDial("[2001:db8::7]:8443"), "[2001:db8::7]:8443"},
+		"a closed port, then a reset":                  {errors.Join(closedPort, resetDial("192.0.2.8:443")), "192.0.2.8:443"},
+		"two resets: the first is the one":             {errors.Join(resetDial("192.0.2.7:443"), resetDial("192.0.2.8:443")), "192.0.2.7:443"},
+		"a closed port":                                {closedPort, ""},
+		"a reset on a read, which is not a dial":       {&net.OpError{Op: "read", Net: "tcp", Addr: net.TCPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.7:443")), Err: syscall.ECONNRESET}, ""},
+		"a reset that names no address":                {&net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNRESET}}, ""},
+		"a reset of another kind of error":             {fmt.Errorf("dial tcp 192.0.2.7:443: %w", syscall.ECONNRESET), ""},
+		"a refusal that holds a reset":                 {refusal(resetDial("192.0.2.7:443")), ""},
+		"a refusal of one address, a reset of another": {errors.Join(refusal(errors.New("not permitted")), resetDial("192.0.2.8:443")), ""},
+		"the rate limit with a reset":                  {fmt.Errorf("%w: %w", ErrRateLimited, resetDial("192.0.2.7:443")), ""},
+		"a request that cannot be built":               {fmt.Errorf("%w: %w", ErrInvalidRequest, resetDial("192.0.2.7:443")), ""},
+		"a timeout":                                    {context.DeadlineExceeded, ""},
+		"nothing":                                      {nil, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, ok := resetWhileOpening(tc.err)
+			switch {
+			case tc.want == "" && ok:
+				t.Fatalf("resetWhileOpening = %v, true; want no reset", got)
+			case tc.want != "" && (!ok || got.String() != tc.want):
+				t.Fatalf("resetWhileOpening = %v, %v; want %s", got, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestAnOfferToAServerThatResetsTheConnectionAsItIsOpenedIsDeclinedByClosing(t *testing.T) {
+	// Whether a reset from a server that accepts and closes at once is met while the
+	// connection is opened or on the first read depends on timing. The answer must
+	// not: the dial is made to fail here the way the first would, every time.
+	e := newEnv(t, []string{"*.example.com", "127.0.0.1"}, authz.TierActiveSafe, pageDNS())
+	const port = 4443
+	e.layer.ports[port] = struct{}{}
+	var dialed []string
+	e.layer.dial = func(_ context.Context, _ *net.Dialer, address string) (net.Conn, error) {
+		dialed = append(dialed, address)
+		return nil, resetDial(address)
+	}
+	p := e.prober(authz.TierActiveSafe)
+	specs := offerSpecs()
+	for _, spec := range specs {
+		res, err := p.Offer(t.Context(), "app.example.com", port, spec.name)
+		if err != nil || res == nil || res.Answer != AnswerDeclinedByClose || res.Offer != spec.name || res.Accepted() || res.Version != 0 || res.CipherSuite != 0 {
+			t.Fatalf("%s: res %+v err %v, want a decline by closing", spec.name, res, err)
+		}
+		if res.Addr != netip.MustParseAddr("127.0.0.1") || res.Port != port {
+			t.Errorf("%s: answered by %v port %d, want the address that reset the connection", spec.name, res.Addr, res.Port)
+		}
+	}
+	// Each offer was one connection and one record, allowed, as when the server resets
+	// after the hello: the answer does not change what was asked or logged.
+	if len(dialed) != len(specs) {
+		t.Errorf("%d connections for %d offers", len(dialed), len(specs))
+	}
+	recs := e.records()
+	if len(recs) != len(specs) {
+		t.Fatalf("%d records for %d offers", len(recs), len(specs))
+	}
+	for _, r := range recs {
+		if r.Entry.Outcome != authz.OutcomeAllowed || r.Entry.Action != actionOffer {
+			t.Errorf("record %+v, want an allowed tls-offer", r.Entry)
+		}
+	}
+}
+
+func TestAnAddressTheWarrantDoesNotPermitIsNeverReadAsAServerThatReset(t *testing.T) {
+	// A refusal that comes up in the dial, beside a reset from another address, is
+	// still a refusal, and no answer is made of the reset.
+	e := newEnv(t, []string{"*.example.com", "127.0.0.1"}, authz.TierActiveSafe, pageDNS())
+	const port = 4443
+	e.layer.ports[port] = struct{}{}
+	e.layer.dial = func(_ context.Context, _ *net.Dialer, address string) (net.Conn, error) {
+		return nil, errors.Join(refusal(errors.New("the address is not permitted")), resetDial(address))
+	}
+	p := e.prober(authz.TierActiveSafe)
+	res, err := p.Offer(t.Context(), "app.example.com", port, settings.TLSOffer12)
+	if res != nil || !errors.Is(err, ErrRefused) || errors.Is(err, ErrNoConnection) {
+		t.Fatalf("res %+v err %v, want a refusal and no answer", res, err)
 	}
 }
 
