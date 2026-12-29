@@ -152,7 +152,7 @@ func richOffers(_ context.Context, host string, port int, offer string) (*transp
 	return reply(offer, port, transport.AnswerDeclinedByAlert), nil
 }
 
-// offersRun is a run built to show every way the offers step can end, over four
+// offersRun is a run built to show every way the offers step can end, over six
 // names with two service ports each (443 and 8443):
 //
 //	a.example.com  TLS seen on 443, and a refusal on the second offer ends the name,
@@ -164,6 +164,13 @@ func richOffers(_ context.Context, host string, port int, offer string) (*transp
 //	               TLS server, so the other offers are not put; on 8443 the first
 //	               offer finds no server, and the rest are not put
 //	d.example.com  TLS seen on both ports, every offer accepted or declined
+//	e.example.com  silent without TLS on 443, like a server that takes only an old
+//	               protocol: its first offer is accepted, so every offer is put,
+//	               whatever the later answers are
+//	f.example.com  silent without TLS on both ports: on 443 the first offer finds no
+//	               server, which ends that port and not the name, so 8443 is still
+//	               asked, and its first offer is declined by a close, which does not
+//	               show a TLS server, so the rest are not put
 func offersRun(t testing.TB) Run {
 	t.Helper()
 	e := newRunEnv(t)
@@ -178,6 +185,7 @@ func offersRun(t testing.TB) Run {
 		if host == "a.example.com" || host == "d.example.com" {
 			return tlsServer(testCert(host, host), nil)(ctx, host, port)
 		}
+		// e takes TLS 1.0 only, so the usual handshake of the service step does not complete.
 		return nil, errNotTLS
 	}
 	e.p.page = func(context.Context, string, int, bool) (*transport.Page, error) { return nil, errNoConnection }
@@ -191,12 +199,20 @@ func offersRun(t testing.TB) Run {
 			return nil, errNoConnection
 		case host == "b.example.com":
 			return reply(offer, port, transport.AnswerDeclinedByAlert), nil
+		case host == "f.example.com" && port == 443:
+			return nil, errNoConnection
+		case host == "e.example.com" && offer == settings.TLSOffer10:
+			return reply(offer, port, transport.AnswerAccepted), nil
+		case host == "e.example.com" && offer == settings.TLSOffer11:
+			return reply(offer, port, transport.AnswerDeclinedByClose), nil
+		case host == "e.example.com":
+			return reply(offer, port, transport.AnswerDeclinedByAlert), nil
 		case host == "d.example.com" && offer == settings.TLSOffer10:
 			return reply(offer, port, transport.AnswerAccepted), nil
 		}
 		return reply(offer, port, transport.AnswerDeclinedByClose), nil
 	}
-	plan := planOf("a.example.com", "b.example.com", "c.example.com", "d.example.com")
+	plan := planOf("a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com", "f.example.com")
 	cfg := runCfg()
 	cfg.Services = serviceCfg(443, 8443)
 	cfg.Web.Endpoints = nil
@@ -219,7 +235,9 @@ func offersRun(t testing.TB) Run {
 	want := "a.example.com:443=declined-closed,refused,not-checked a.example.com:8443=not-checked,not-checked,not-checked " +
 		"b.example.com:443=declined-alert,declined-alert,declined-alert " +
 		"c.example.com:443=failed,not-checked,not-checked c.example.com:8443=no-answer,not-checked,not-checked " +
-		"d.example.com:443=accepted,declined-closed,declined-closed d.example.com:8443=accepted,declined-closed,declined-closed"
+		"d.example.com:443=accepted,declined-closed,declined-closed d.example.com:8443=accepted,declined-closed,declined-closed " +
+		"e.example.com:443=accepted,declined-closed,declined-alert e.example.com:8443=accepted,declined-closed,declined-alert " +
+		"f.example.com:443=no-answer,not-checked,not-checked f.example.com:8443=declined-closed,not-checked,not-checked"
 	if strings.Join(got, " ") != want {
 		t.Fatalf("the offers fixture changed:\n got %s\nwant %s", strings.Join(got, " "), want)
 	}

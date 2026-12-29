@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -280,6 +281,64 @@ func TestACancelDuringTheOffersKeepsWhatItFoundAndSaysWhatItDidNotReach(t *testi
 	}
 	if !run.Consistent() {
 		t.Errorf("problems: %s", problemsOf(run))
+	}
+}
+
+func TestAnOfferTheEndOfTheRunCutIsAskedButHasNoAnswerAndTheStoppedRecordStillKeeps(t *testing.T) {
+	e := newRunEnv(t).aTLSSite()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// The context ends while the second offer to a is on its way, and the ask comes
+	// back with the context's error: the offer was put, and nothing answered it.
+	inner := e.p.offer
+	e.p.offer = func(c context.Context, host string, port int, offer string) (*transport.OfferResult, error) {
+		if offer == settings.TLSOffer12 {
+			cancel()
+			return nil, c.Err()
+		}
+		return inner(c, host, port, offer)
+	}
+	run, err := e.enumerate(ctx, planOf("a.example.com", "c.example.com"), tlsRunCfg())
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrAuditMismatch) {
+		t.Fatalf("err = %v, want the context's error and no mismatch", err)
+	}
+	if run.State != RunCancelled || run.TLS.State != StepStopped {
+		t.Fatalf("run %s, tls %+v", run.State, run.TLS.StepInfo)
+	}
+	// Two offers were asked of a and one of them has an answer: the count is of asks.
+	res, answered := run.TLS.Result, 0
+	for _, h := range res.Hosts {
+		for _, p := range h.Ports {
+			for _, o := range p.Offers {
+				if o.State != OfferNotChecked {
+					answered++
+				}
+			}
+		}
+	}
+	if answered != 1 || res.Offers != 2 {
+		t.Fatalf("%d offers have an answer and %d were asked, want 1 and 2", answered, res.Offers)
+	}
+	if !run.Consistent() {
+		t.Errorf("problems: %s", problemsOf(run))
+	}
+	// A stopped step may have asked more than it has answers for, and a record of it
+	// is still one that a store keeps and gives back whole.
+	if err := run.Validate(); err != nil {
+		t.Errorf("a run stopped with an ask in flight is refused: %v", err)
+	}
+	b, err := EncodeRun(run)
+	if err != nil {
+		t.Fatalf("a run stopped with an ask in flight cannot be kept: %v", err)
+	}
+	if back, err := DecodeRun(b); err != nil || !reflect.DeepEqual(back, run) {
+		t.Errorf("the record read back is not the run kept: %v", err)
+	}
+	// And the same run that had gone to its end has no ask without an answer.
+	done := run
+	done.TLS.State, done.TLS.Why = StepDone, ""
+	if err := done.Validate(); err == nil {
+		t.Error("a step that ran to the end with an ask that has no answer was accepted")
 	}
 }
 

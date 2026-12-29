@@ -184,6 +184,84 @@ func TestEveryOfferIsPutOnEachTLSPortInTheOrderOfTheSettings(t *testing.T) {
 	}
 }
 
+func TestAnAnswerNoOfferCouldHaveGivenIsAFailureThatEndsNothing(t *testing.T) {
+	// A server that was asked TLS 1.0 alone and says it chose TLS 1.3 gave no answer
+	// to that offer. It says nothing about the next one, which is put as usual.
+	p := &fakeProber{}
+	p.offer = func(_ context.Context, _ string, port int, offer string) (*transport.OfferResult, error) {
+		r := reply(offer, port, transport.AnswerAccepted)
+		if offer == settings.TLSOffer10 {
+			r.Version = tls.VersionTLS13
+		}
+		return r, nil
+	}
+	res := putOffers(t, p, tlsHosts([]int{443}, "a.example.com"), offerCfg(settings.TLSOffer10, settings.TLSOffer12))
+	got := res.Hosts[0].Ports[0].Offers
+	if got[0].State != OfferFailed || got[1].State != OfferAccepted || res.Offers != 2 || len(p.all()) != 2 {
+		t.Errorf("offers = %+v, asked %d, calls %d: want a failure, then the next offer put and accepted", got, res.Offers, len(p.all()))
+	}
+}
+
+func TestWhatAnAcceptedOfferCanReportIsFixedForEachOffer(t *testing.T) {
+	// The versions a server can have chosen, offer by offer. A weak family is offered
+	// at the three versions before TLS 1.3, which has none of those suites.
+	old := []string{"TLS 1.0", "TLS 1.1", "TLS 1.2"}
+	want := map[string][]string{
+		settings.TLSOffer10:     {"TLS 1.0"},
+		settings.TLSOffer11:     {"TLS 1.1"},
+		settings.TLSOffer12:     {"TLS 1.2"},
+		settings.TLSOffer13:     {"TLS 1.3"},
+		settings.TLSOfferRC4:    old,
+		settings.TLSOffer3DES:   old,
+		settings.TLSOfferRSAKex: old,
+	}
+	if len(versionsOf) != len(want) || len(want) != len(settings.KnownTLSOffers()) {
+		t.Fatalf("the table holds %d offers, the settings know %d", len(versionsOf), len(settings.KnownTLSOffers()))
+	}
+	for offer, vs := range want {
+		for _, v := range []string{"TLS 1.0", "TLS 1.1", "TLS 1.2", "TLS 1.3", "SSL 3.0", "", "tls 1.0"} {
+			if got, fits := slices.Contains(versionsOf[offer], v), slices.Contains(vs, v); got != fits {
+				t.Errorf("%s accepted at %q: table says %v, want %v", offer, v, got, fits)
+			}
+		}
+	}
+
+	// The suites, by name. Each family is told by its name, and a name that does not
+	// begin as a suite's does fits no offer.
+	const (
+		rc4  = "TLS_ECDHE_RSA_WITH_RC4_128_SHA"
+		des  = "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA"
+		rsa  = "TLS_RSA_WITH_AES_128_CBC_SHA"
+		cbc  = "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"
+		t13  = "TLS_AES_128_GCM_SHA256"
+		t13b = "TLS_AES_256_GCM_SHA384"
+		t13c = "TLS_CHACHA20_POLY1305_SHA256"
+	)
+	for _, c := range []struct {
+		offer, suite string
+		fits         bool
+	}{
+		{settings.TLSOffer10, cbc, true}, {settings.TLSOffer10, rc4, true}, {settings.TLSOffer10, t13, false},
+		{settings.TLSOffer10, "ECDHE_RSA_WITH_AES_128_CBC_SHA", false}, {settings.TLSOffer10, "", false}, {settings.TLSOffer10, "0xBEEF", false},
+		{settings.TLSOffer11, cbc, true}, {settings.TLSOffer11, t13b, false}, {settings.TLSOffer11, "AES", false},
+		{settings.TLSOffer12, cbc, true}, {settings.TLSOffer12, t13c, false}, {settings.TLSOffer12, "AES", false},
+		{settings.TLSOffer13, t13, true}, {settings.TLSOffer13, t13b, true}, {settings.TLSOffer13, t13c, true},
+		{settings.TLSOffer13, cbc, false}, {settings.TLSOffer13, rc4, false}, {settings.TLSOffer13, "TLS_AES_128_GCM_SHA384", false}, {settings.TLSOffer13, "", false},
+		{settings.TLSOfferRC4, rc4, true}, {settings.TLSOfferRC4, "TLS_RSA_WITH_RC4_128_SHA", true}, {settings.TLSOfferRC4, des, false},
+		{settings.TLSOfferRC4, cbc, false}, {settings.TLSOfferRC4, t13, false}, {settings.TLSOfferRC4, "ECDHE_RSA_WITH_RC4_128_SHA", false},
+		{settings.TLSOfferRC4, "TLS_ECDHE_RSA_WITH_XRC4_128_SHA", false},
+		{settings.TLSOffer3DES, des, true}, {settings.TLSOffer3DES, "TLS_RSA_WITH_3DES_EDE_CBC_SHA", true}, {settings.TLSOffer3DES, rc4, false},
+		{settings.TLSOffer3DES, cbc, false}, {settings.TLSOffer3DES, t13, false}, {settings.TLSOffer3DES, "ECDHE_RSA_WITH_3DES_EDE_CBC_SHA", false},
+		{settings.TLSOffer3DES, "TLS_RSA_WITH_X3DES_EDE_CBC_SHA", false},
+		{settings.TLSOfferRSAKex, rsa, true}, {settings.TLSOfferRSAKex, "TLS_RSA_WITH_RC4_128_SHA", true}, {settings.TLSOfferRSAKex, cbc, false},
+		{settings.TLSOfferRSAKex, des, false}, {settings.TLSOfferRSAKex, t13, false}, {settings.TLSOfferRSAKex, "RSA_WITH_AES_128_CBC_SHA", false},
+	} {
+		if got := suiteFits(c.offer, c.suite); got != c.fits {
+			t.Errorf("suiteFits(%s, %q) = %v, want %v", c.offer, c.suite, got, c.fits)
+		}
+	}
+}
+
 func TestAnAcceptedOfferSaysWhatTheServerChoseInWordsAndWhereItWasMade(t *testing.T) {
 	p := &fakeProber{offer: func(_ context.Context, _ string, port int, offer string) (*transport.OfferResult, error) {
 		r := reply(offer, port, transport.AnswerAccepted)

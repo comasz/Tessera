@@ -116,6 +116,12 @@ func corruptions() []corruption {
 	addFrom("liveness", "services.result.hosts", "hosts of a step that did not run", func(r *Run) { r.Services.Result.Hosts = []HostServices{{Name: "a.example.com"}} }, "services.result")
 	addFrom("liveness", "tls.result", "findings of a step that did not run", func(r *Run) { r.TLS.Result.Offers = 1 }, "tls.result")
 	addFrom("liveness", "tls.result.hosts", "hosts of a step that did not run", func(r *Run) { r.TLS.Result.Hosts = []HostOffers{{Name: "a.example.com"}} }, "tls.result")
+	// Every count of a step that did not run is nought, so none of them can be used to
+	// carry a number through a record that says the step asked nothing.
+	addFrom("liveness", "tls.result.cut", "names left out by a step that did not run", func(r *Run) { r.TLS.Result.Cut = 1 }, "tls.result")
+	addFrom("liveness", "tls.result.no_ports", "names with no open silent port found by a step that did not run", func(r *Run) { r.TLS.Result.NoPorts = 1 }, "tls.result")
+	addFrom("liveness", "tls.result.invalid", "names that were not plain found by a step that did not run", func(r *Run) { r.TLS.Result.Invalid = 1 }, "tls.result")
+	addFrom("liveness", "tls.result.bad_ports", "ports that were not plain found by a step that did not run", func(r *Run) { r.TLS.Result.BadPorts = 1 }, "tls.result")
 	add("liveness.result", "findings of a step that is off", func(r *Run) {
 		r.Liveness.State, r.Liveness.Why, r.Liveness.StartedAt, r.Liveness.EndedAt, r.Liveness.Audit = StepOff, "off", time.Time{}, time.Time{}, AuditCheck{}
 		r.Services.State, r.Services.Why, r.Services.StartedAt, r.Services.EndedAt, r.Services.Audit = StepOff, "off", time.Time{}, time.Time{}, AuditCheck{}
@@ -532,6 +538,15 @@ func corruptions() []corruption {
 	add("tls.result.bad_ports", "ports that were listed twice, though the services result holds each once", func(r *Run) { r.TLS.Result.BadPorts = 1 }, "tls.result.bad_ports")
 	add("tls.result.offers", "negative", func(r *Run) { r.TLS.Result.Offers = -1 }, "tls.result.offers")
 	add("tls.result.offers", "more than the offers there are", func(r *Run) { r.TLS.Result.Offers = 99 }, "tls.result.offers")
+	addFrom("tls", "tls.result.offers", "more than the offers there are, in a step that was stopped", func(r *Run) {
+		n := 0
+		for _, h := range r.TLS.Result.Hosts {
+			for _, p := range h.Ports {
+				n += len(p.Offers)
+			}
+		}
+		r.TLS.Result.Offers = n + 1
+	}, "tls.result.offers")
 	addFrom("offers", "tls.result.offers", "fewer than the offers that have an answer", func(r *Run) { r.TLS.Result.Offers-- }, "is less than the number of offers that have an answer")
 	addFrom("offers", "tls.result.offers", "more than the offers put, in a step that ran to the end", func(r *Run) { r.TLS.Result.Offers++ }, "in a step that ran to the end")
 
@@ -559,6 +574,10 @@ func corruptions() []corruption {
 	addFrom("tls", "tls.result.hosts.checked_at", "set for a name no offer of which was put", func(r *Run) { r.TLS.Result.Hosts[1].CheckedAt = r.StartedAt }, "tls.result.hosts[1].checked_at")
 
 	add("tls.result.hosts.ports", "none, where the services result found an open silent port", func(r *Run) { r.TLS.Result.Hosts[0].Ports = nil }, tlsH0+".ports")
+	add("tls.result.hosts.ports", "one more than the services result found an open silent port for", func(r *Run) {
+		h := &r.TLS.Result.Hosts[0]
+		h.Ports = append(h.Ports, h.Ports[0])
+	}, tlsH0+".ports")
 	add("tls.result.hosts.ports.port", "not the port in its place", func(r *Run) { r.TLS.Result.Hosts[0].Ports[0].Port = 8443 }, tlsH0+".ports[0].port")
 	add("tls.result.hosts.ports.tls_seen", "not what the services result says about the handshake", func(r *Run) { r.TLS.Result.Hosts[0].Ports[0].TLSSeen = false }, tlsH0+".ports[0].tls_seen")
 	add("tls.result.hosts.ports.offers", "another list from the first port's", func(r *Run) {
@@ -566,6 +585,10 @@ func corruptions() []corruption {
 		p.Offers = p.Offers[:3]
 	}, tlsH1+".ports[0].offers")
 	add("tls.result.hosts.ports.offers", "none", func(r *Run) { allPorts(r, func(p *PortOffers) { p.Offers = nil }) }, tlsH0+".ports[0].offers")
+	add("tls.result.hosts.ports.offers", "a later port that lists more offers than the first", func(r *Run) {
+		p := &r.TLS.Result.Hosts[1].Ports[0]
+		p.Offers = append(p.Offers, OfferResult{Offer: settings.TLSOffer3DES, State: OfferNotChecked, Why: "x"})
+	}, tlsH1+".ports[0].offers")
 	add("tls.result.hosts.ports.offers", "more than there are offers", func(r *Run) {
 		allPorts(r, func(p *PortOffers) { p.Offers = make([]OfferResult, len(settings.KnownTLSOffers())+1) })
 	}, tlsH0+".ports[0].offers")
@@ -628,6 +651,10 @@ func corruptions() []corruption {
 		o := of(r, 2, 1)
 		*o = OfferResult{Offer: o.Offer, State: OfferDeclinedByAlert, Addr: docAddr}
 	}, "tls.result.hosts[2].ports[0].offers[1].state")
+	addFrom("offers", "tls.result.hosts.ports.offers.state", "an offer put after the only one a silent port with no TLS was asked was declined by a close", func(r *Run) {
+		o := &r.TLS.Result.Hosts[5].Ports[1].Offers[1]
+		*o = OfferResult{Offer: o.Offer, State: OfferDeclinedByAlert, Addr: docAddr}
+	}, "tls.result.hosts[5].ports[1].offers[1].state")
 	addFrom("offers", "tls.result.hosts.ports.offers.state", "an offer put on a port after the first found no server", func(r *Run) {
 		o := &r.TLS.Result.Hosts[2].Ports[1].Offers[1]
 		*o = OfferResult{Offer: o.Offer, State: OfferDeclinedByAlert, Addr: docAddr}
