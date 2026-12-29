@@ -416,6 +416,28 @@ How the check counts: an open port with a completed handshake is examined; an op
 
 The name is matched the way a browser reads it: the same name in any case, or a wildcard that stands for one whole label at the front with at least two labels after it. A name with a star in it is never matched as a host. The names a certificate lists are facts about it; they are never looked up, contacted or added to a scope.
 
+### The TLS protocols check
+
+The third check is `tls-protocols`. It declares active-safe and reads the `services` and `tls` steps, so it is skipped when either did not run (the `tls` step is off when `tcp.tls_offers` is empty) and it leaves one audit record when it runs. It has no setting of its own: it is built from `posture.max_evidence` and `posture.max_fact_chars` and keeps inside both. It reads the answers the offers step kept, and from the services step only the handshake that the usual offer completed, if one did.
+
+| Observation | Reported when |
+| --- | --- |
+| The server accepted a TLS 1.0 (or 1.1) handshake | Any accepted offer negotiated that version, whether it was the offer made for the version or a family of suites that was taken at it. The offer made for the version is the evidence when it was accepted. |
+| The server accepted an RC4 cipher suite, a Triple DES cipher suite, or a key exchange without forward secrecy | The suite an accepted offer chose belongs to that family by its name (the same rule a stored record is held to). One suite can belong to two families and then each is reported. A server that picks such a suite for an ordinary version offer is reported as it would be for the family offer. |
+| The usual TLS handshake did not complete, but another offer was accepted | The port's `tls_seen` is false and some offer was accepted. The certificate check reads only completed usual handshakes, so this server has not had its certificate looked at. |
+| No TLS 1.2 or 1.3 handshake was accepted, only older versions | TLS 1.2 and TLS 1.3 were both offered and both declined, an older version was accepted, and neither an accepted offer nor the handshake of the service run negotiated TLS 1.2 or 1.3. |
+| TLS 1.3 was not seen to be accepted (information) | TLS 1.2 was seen, by an accepted offer or by the handshake of the service run, TLS 1.3 was offered and declined, and TLS 1.3 was seen nowhere. |
+
+**What counts as a decline.** An offer the server answered with an alert, or by closing the connection, was declined. An offer that failed, was refused, found nothing listening or was never reached is not a decline and supports no claim: it is not read as a "no". A decline is also only a fact about that offer from this client at that time, so no title or detail says a server does not support something. The claims that rest on a decline by closing the connection say in their detail that this is weaker evidence than an alert, because a busy server or a device in the path can close a connection too.
+
+**Answers from one server.** A name can have several addresses and each offer can be answered by a different one. The two claims that set one answer against another (only older versions; TLS 1.2 but not 1.3) are made only when every answer on the port came from one address, the handshake of the service run included, and when a port that the run says completed a handshake has one in the services step with a version of TLS 1.2 or 1.3. The claims about one accepted offer are not held to this: what one server accepted at one address is true whatever the other addresses do, and the evidence names the address that answered.
+
+**How the check counts.** A port at least one of whose offers was answered (accepted, or declined) is examined; a port none was answered on is unreached. A run that stopped part way holds fewer answers, and the result lists the step as incomplete. Titles and details are written by Tessera and hold nothing a server said; the facts quote the negotiated version, the suite and the address, cut to `posture.max_fact_chars`, and the most telling fact is first so that it survives a limit of one.
+
+**Not every server that is old is reached.** A server that answers an offer for a version above its own by agreeing to its own lower version, instead of sending an alert, ends the handshake on the client's side with an error, and the offers step keeps it as failed. The claims that need a decline are not made for such a server, and the offers that it did accept are still reported.
+
+### What the package cannot reach
+
 **The package cannot reach what it must not.** Tests read its source: it imports nothing that reaches a network, a file or another program, uses nothing of the engine but the request, the tier and the reasons of a refusal, starts no goroutine, reads the clock only to date its decisions, keeps no state between calls, and calls a check in one place, after the one call that asks the engine.
 
 ## Passive lookups at a third-party source

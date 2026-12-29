@@ -104,16 +104,22 @@ func TestOfTheEngineOnlyTheCheckRequestTheTierAndTheReasonsAreUsed(t *testing.T)
 
 func TestOfTheRunOnlyItsTypesAndStatesAreUsedAndNothingThatAsksOrStores(t *testing.T) {
 	// The types a check reads and the states of a step. No Enumerate, no Decode or
-	// Encode, no prober: a check reads a record and nothing more.
-	want := "CertInfo,EndpointResult,HeaderFact,OffersResult,PortOpen,Result,Run,ServiceResult,Step,StepDone,StepInfo,StepLiveness,StepName,StepOff,StepServices,StepStopped,StepTLS,StepWeb,TLSInfo,WebAnswered,WebPage,WebResult"
+	// Encode, no prober: a check reads a record and nothing more. The TLS protocols
+	// check reads the offers step (HostOffers, PortOffers, OfferResult and the three
+	// answers a server can give), and asks the one pure rule that tells which weak
+	// family a cipher suite belongs to (SuiteInFamily).
+	want := "CertInfo,EndpointResult,HeaderFact,HostOffers,OfferAccepted,OfferDeclinedByAlert,OfferDeclinedByClose,OfferResult,OffersResult,PortOffers,PortOpen,Result,Run,ServiceResult,Step,StepDone,StepInfo,StepLiveness,StepName,StepOff,StepServices,StepStopped,StepTLS,StepWeb,SuiteInFamily,TLSInfo,WebAnswered,WebPage,WebResult"
 	if got := used(t, "enum"); got != want {
 		t.Errorf("uses enum.{%s}, want enum.{%s}", got, want)
 	}
 }
 
 func TestOfTheSettingsOnlyThePostureLimitsTheCheckThresholdsAndTheCeilingsAreRead(t *testing.T) {
-	if got := used(t, "settings"); got != "CheckSettings,EnumCeilings,MaxCertWarnDays,PostureSettings" {
-		t.Errorf("uses settings.{%s}", got)
+	// The seven TLSOffer names are constants: the check finds an offer by the name the
+	// settings give it, and never builds one.
+	want := "CheckSettings,EnumCeilings,MaxCertWarnDays,PostureSettings,TLSOffer10,TLSOffer11,TLSOffer12,TLSOffer13,TLSOffer3DES,TLSOfferRC4,TLSOfferRSAKex"
+	if got := used(t, "settings"); got != want {
+		t.Errorf("uses settings.{%s}, want settings.{%s}", got, want)
 	}
 }
 
