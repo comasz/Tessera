@@ -188,6 +188,21 @@ func suiteFits(offer, suite string) bool {
 	return strings.HasPrefix(suite, "TLS_") && !slices.Contains(tls13Suites, suite)
 }
 
+// SuiteInFamily says whether a cipher suite, by its standard name, belongs to the
+// weak family the offer of that name puts (suites-rc4, suites-3des or
+// suites-rsa-kex). It is false for any other offer name, so a version offer or an
+// offer Tessera does not know says nothing. A family is told by the suite's name,
+// the way an accepted offer is held to it: a suite that is both RC4 and plain RSA
+// key exchange belongs to both. It is for a check that has to say which weakness a
+// suite a server chose carries, whichever offer the server chose it under.
+func SuiteInFamily(offer, suite string) bool {
+	switch offer {
+	case settings.TLSOfferRC4, settings.TLSOffer3DES, settings.TLSOfferRSAKex:
+		return suiteFits(offer, suite)
+	}
+	return false
+}
+
 // OfferConfig bounds a TLS offers run. Every field comes from the settings (see
 // OfferConfigFrom): the zero value is refused, so a run cannot start without limits.
 type OfferConfig struct {

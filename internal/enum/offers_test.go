@@ -262,6 +262,53 @@ func TestWhatAnAcceptedOfferCanReportIsFixedForEachOffer(t *testing.T) {
 	}
 }
 
+func TestASuiteIsOfAFamilyOnlyForTheThreeWeakFamilyOffersAndByItsName(t *testing.T) {
+	const (
+		rc4rsa = "TLS_RSA_WITH_RC4_128_SHA"
+		des    = "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA"
+		rsa    = "TLS_RSA_WITH_AES_128_CBC_SHA"
+		gcm    = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+		t13    = "TLS_AES_128_GCM_SHA256"
+	)
+	families := []string{settings.TLSOfferRC4, settings.TLSOffer3DES, settings.TLSOfferRSAKex}
+	for _, c := range []struct {
+		suite string
+		in    string // the families the suite belongs to, comma separated, in the order of the offers
+	}{
+		{rc4rsa, "suites-rc4,suites-rsa-kex"}, // one suite, two weaknesses
+		{des, "suites-3des"},
+		{"TLS_RSA_WITH_3DES_EDE_CBC_SHA", "suites-3des,suites-rsa-kex"},
+		{"TLS_ECDHE_RSA_WITH_RC4_128_SHA", "suites-rc4"},
+		{rsa, "suites-rsa-kex"},
+		{gcm, ""}, {t13, ""}, {"", ""}, {"RSA_WITH_RC4_128_SHA", ""}, {"tls_rsa_with_rc4_128_sha", ""}, {"XTLS_RSA_WITH_AES_128_CBC_SHA", ""},
+	} {
+		var got []string
+		for _, f := range families {
+			if SuiteInFamily(f, c.suite) {
+				got = append(got, f)
+			}
+		}
+		if strings.Join(got, ",") != c.in {
+			t.Errorf("%q is in families %q, want %q", c.suite, strings.Join(got, ","), c.in)
+		}
+		// The answer is the one the record is held to.
+		for _, f := range families {
+			if SuiteInFamily(f, c.suite) != suiteFits(f, c.suite) {
+				t.Errorf("SuiteInFamily and suiteFits disagree for %s and %q", f, c.suite)
+			}
+		}
+	}
+	// A version offer is not a family, and neither is a name nobody knows, whichever
+	// suite is asked about: suiteFits would take any ordinary suite for them.
+	for _, offer := range append(slices.Clone(settings.KnownTLSOffers()[:4]), "", "suites-rc4 ", "SUITES-RC4", "suites-md5", "tls-1.4") {
+		for _, suite := range []string{rc4rsa, des, rsa, gcm, t13} {
+			if SuiteInFamily(offer, suite) {
+				t.Errorf("%q is read as a family and holds %q", offer, suite)
+			}
+		}
+	}
+}
+
 func TestAnAcceptedOfferSaysWhatTheServerChoseInWordsAndWhereItWasMade(t *testing.T) {
 	p := &fakeProber{offer: func(_ context.Context, _ string, port int, offer string) (*transport.OfferResult, error) {
 		r := reply(offer, port, transport.AnswerAccepted)
