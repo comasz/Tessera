@@ -268,9 +268,54 @@ func (p *Prober) Offer(ctx context.Context, host string, port int, offer string)
 			return nil
 		})
 	if err != nil {
+		if remote, ok := resetWhileOpening(err); ok {
+			// The server accepted the connection and reset it before the dial returned.
+			// That is the ending of a connection the server accepted, read the same as
+			// when the reset reaches the client a moment later, after the hello. Which of
+			// the two a client sees depends on timing, and an answer must not.
+			return &OfferResult{Offer: spec.name, Addr: remote.Addr(), Port: remote.Port(), Answer: AnswerDeclinedByClose}, nil
+		}
 		return nil, targetError(host, err)
 	}
 	return out, nil
+}
+
+// resetWhileOpening says whether err is a dial that ended because a server
+// accepted the connection and reset it before the dial returned, and gives the
+// address that did. The connection was made, unlike one to a closed port, which is
+// refused outright. Any refusal in err wins: an address the warrant does not
+// permit is never read as a server that answered. Of the attempts a dial made
+// (one for each address of the name), the first reset is the one reported.
+func resetWhileOpening(err error) (netip.AddrPort, bool) {
+	if errors.Is(err, ErrRefused) || errors.Is(err, ErrRateLimited) || errors.Is(err, ErrInvalidRequest) {
+		return netip.AddrPort{}, false
+	}
+	return firstDialReset(err)
+}
+
+// firstDialReset looks through err, which may hold the errors of several
+// attempts, for the first dial that was reset. It walks the errors itself because
+// errors.As stops at the first dial error, which may be a refused connection to
+// another address.
+func firstDialReset(err error) (netip.AddrPort, bool) {
+	switch e := err.(type) { //nolint:errorlint // the walk is the point: each error of a joined one is looked at
+	case nil:
+	case *net.OpError:
+		if e.Op == "dial" && e.Addr != nil && errors.Is(e.Err, syscall.ECONNRESET) {
+			if ap, perr := netip.ParseAddrPort(e.Addr.String()); perr == nil {
+				return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
+			}
+		}
+	case interface{ Unwrap() []error }:
+		for _, c := range e.Unwrap() {
+			if ap, ok := firstDialReset(c); ok {
+				return ap, true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return firstDialReset(e.Unwrap())
+	}
+	return netip.AddrPort{}, false
 }
 
 // TLS alert numbers that mean "I cannot agree to what you offered", from RFC

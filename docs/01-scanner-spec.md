@@ -125,7 +125,7 @@ Each offer ends in one state, and each port has one entry for every offer in the
 | --- | --- |
 | `accepted` | The server completed a handshake under the offer. The result holds the version and the cipher suite it chose, in words. |
 | `declined-alert` | The server answered with a TLS alert that says it cannot agree to the offer. |
-| `declined-closed` | The server ended the connection after the hello without an alert. Weaker evidence than an alert: an overloaded server and a middlebox do the same. |
+| `declined-closed` | The server ended the connection without an alert, after the hello or by resetting it as it was being made (which of the two a client sees depends on timing, so both are the same answer). Weaker evidence than an alert: an overloaded server and a middlebox do the same. |
 | `no-answer` | Nothing accepted a connection on the port. The other offers to that port are not put, and the next port is still asked. |
 | `refused` | The transport would not ask and nothing was sent: the warrant does not cover the name, has ended, or the name now points at an address the warrant does not permit. |
 | `failed` | The offer was not answered, and why is said in words: the server did not speak TLS, was too slow, or answered with something that is not a reply to an offer; the rate limit held it back. It is never read as a decline. |
