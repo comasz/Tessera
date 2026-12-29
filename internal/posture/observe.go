@@ -47,7 +47,8 @@ func indexOf(view enum.Run) index {
 		}
 	}
 	for _, h := range view.TLS.Result.Hosts {
-		add(h.Name)
+		// A name here always has a port: the step holds only names with an open
+		// silent one, and adding a port adds the name.
 		for _, p := range h.Ports {
 			add(h.Name, p.Port)
 		}

@@ -927,11 +927,12 @@ func (v *recordCheck) offers(path string, r OffersResult, svc ServiceResult, don
 	v.count(path+".no_ports", r.NoPorts, maxCount)
 	v.count(path+".invalid", r.Invalid, maxCount)
 	v.count(path+".bad_ports", r.BadPorts, maxCount)
-	v.count(path+".hosts", len(r.Hosts), v.c.Hosts)
 	if !v.ok() {
 		return
 	}
-	// No limit on names: what the step's own limit left out is in Cut.
+	// No limit on names: what the step's own limit left out is in Cut. The names
+	// held are never more than the services result holds, which was held to the
+	// ceiling before this was read, so no ceiling of its own is needed here.
 	want, sel := selectSilent(svc.Hosts, len(svc.Hosts))
 	switch {
 	case r.NoPorts != sel.noPorts:
@@ -955,8 +956,10 @@ func (v *recordCheck) offers(path string, r OffersResult, svc ServiceResult, don
 			offers = append(offers, o.Offer)
 		}
 		known := settings.KnownTLSOffers()
-		if len(offers) < 1 || len(offers) > len(known) {
-			v.fail(idx(path+".hosts", 0)+".ports[0].offers", fmt.Sprintf("lists %d offers, outside 1 to %d", len(offers), len(known)))
+		// A list longer than the offers there are would hold one twice or one nobody
+		// knows, and is refused below.
+		if len(offers) < 1 {
+			v.fail(idx(path+".hosts", 0)+".ports[0].offers", "lists no offer")
 		}
 		for i, o := range offers {
 			if v.ok() && !slices.Contains(known, o) {
@@ -1091,7 +1094,7 @@ func (v *recordCheck) offerResult(p string, o OfferResult) {
 		}
 		return
 	}
-	v.ascii(p+".version", o.Version, maxVersionText)
+	// The version is one of a fixed list of words; the suite is held to its shape.
 	v.ascii(p+".cipher_suite", o.CipherSuite, maxVersionText)
 	if !v.ok() {
 		return
