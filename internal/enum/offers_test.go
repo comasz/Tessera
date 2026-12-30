@@ -121,8 +121,11 @@ func offerOf(t testing.TB, p PortOffers, offer string) OfferResult {
 // a version and a cipher suite from what the offer held, as a real one must.
 func reply(offer string, port int, answer transport.Answer) *transport.OfferResult {
 	r := &transport.OfferResult{Offer: offer, Addr: docAddr, Port: uint16(port), Answer: answer} //nolint:gosec // test ports are small
-	if answer == transport.AnswerAccepted {
+	switch answer {
+	case transport.AnswerAccepted:
 		r.Version, r.CipherSuite = chosenFor[offer][0], chosenFor[offer][1]
+	case transport.AnswerDeclinedByVersion:
+		r.Named = namedBelow[offer]
 	}
 	return r
 }
@@ -372,6 +375,140 @@ func TestADeclineByAnAlertAndADeclineByClosingAreToldApartAndCarryNoVersion(t *t
 	}
 }
 
+func TestADeclineByVersionIsItsOwnStateAndKeepsTheVersionTheServerNamedAndNothingNegotiated(t *testing.T) {
+	// Every offer, against a server that names the version just below it and one
+	// that names SSL 3.0, the lowest a server can name.
+	for _, name := range []string{"below the offer", "SSL 3.0"} {
+		t.Run(name, func(t *testing.T) {
+			p := &fakeProber{offer: func(_ context.Context, _ string, port int, offer string) (*transport.OfferResult, error) {
+				r := reply(offer, port, transport.AnswerDeclinedByVersion)
+				if name == "SSL 3.0" {
+					r.Named = 0x0300
+				}
+				return r, nil
+			}}
+			res := putOffers(t, p, tlsHosts([]int{443}, "a.example.com"), offerCfg())
+			pr := res.Hosts[0].Ports[0]
+			want := map[string]string{
+				settings.TLSOffer10: "SSL 3.0", settings.TLSOffer11: "TLS 1.0", settings.TLSOffer12: "TLS 1.1", settings.TLSOffer13: "TLS 1.2",
+				settings.TLSOfferRC4: "SSL 3.0", settings.TLSOffer3DES: "SSL 3.0", settings.TLSOfferRSAKex: "SSL 3.0",
+			}
+			if len(pr.Offers) != len(settings.KnownTLSOffers()) {
+				t.Fatalf("%d offers", len(pr.Offers))
+			}
+			for _, o := range pr.Offers {
+				named := want[o.Offer]
+				if name == "SSL 3.0" {
+					named = "SSL 3.0"
+				}
+				if o.State != OfferDeclinedByVersion || o.Named != named {
+					t.Errorf("%s: %+v, want declined by version naming %s", o.Offer, o, named)
+				}
+				if o.Why != "" || o.Version != "" || o.CipherSuite != "" || o.Addr != docAddr {
+					t.Errorf("%s: %+v: a decline has no reason, negotiated nothing, and was made at an address", o.Offer, o)
+				}
+			}
+			if res.Count(OfferDeclinedByVersion) != len(pr.Offers) || res.Count(OfferAccepted) != 0 || res.Count(OfferDeclinedByAlert) != 0 {
+				t.Errorf("counts: %d by version, %d accepted", res.Count(OfferDeclinedByVersion), res.Count(OfferAccepted))
+			}
+			if res.Offers != len(pr.Offers) || len(p.all()) != len(pr.Offers) {
+				t.Errorf("%d offers counted, %d asked", res.Offers, len(p.all()))
+			}
+		})
+	}
+}
+
+func TestAVersionAnOfferCouldNotHaveBeenDeclinedWithIsAFailureAndNotADecline(t *testing.T) {
+	// A server that names a version at or above the lowest the offer held, a number
+	// that is no version, or nothing, has not said it will speak something older.
+	for _, c := range []struct {
+		offer string
+		named uint16
+		fits  bool
+	}{
+		{settings.TLSOffer10, 0x0300, true},
+		{settings.TLSOffer10, 0x0301, false},
+		{settings.TLSOffer10, 0x0302, false},
+		{settings.TLSOffer10, 0x0303, false},
+		{settings.TLSOffer10, 0x0304, false},
+		{settings.TLSOffer11, 0x0300, true},
+		{settings.TLSOffer11, 0x0301, true},
+		{settings.TLSOffer11, 0x0302, false},
+		{settings.TLSOffer12, 0x0301, true},
+		{settings.TLSOffer12, 0x0302, true},
+		{settings.TLSOffer12, 0x0303, false},
+		{settings.TLSOffer13, 0x0302, true},
+		{settings.TLSOffer13, 0x0303, true},
+		{settings.TLSOffer13, 0x0304, false},
+		{settings.TLSOfferRC4, 0x0300, true},
+		{settings.TLSOfferRC4, 0x0301, false},
+		{settings.TLSOffer3DES, 0x0300, true},
+		{settings.TLSOffer3DES, 0x0303, false},
+		{settings.TLSOfferRSAKex, 0x0300, true},
+		{settings.TLSOfferRSAKex, 0x0302, false},
+		{settings.TLSOffer12, 0x02ff, false},
+		{settings.TLSOffer12, 0x0000, false},
+		{settings.TLSOffer12, 0x0200, false},
+		{settings.TLSOffer12, 0x7a7a, false},
+		{settings.TLSOffer12, 0xffff, false},
+	} {
+		p := &fakeProber{offer: func(_ context.Context, _ string, port int, offer string) (*transport.OfferResult, error) {
+			r := reply(offer, port, transport.AnswerDeclinedByVersion)
+			r.Named = c.named
+			return r, nil
+		}}
+		res := putOffers(t, p, tlsHosts([]int{443}, "a.example.com"), offerCfg(c.offer))
+		o := res.Hosts[0].Ports[0].Offers[0]
+		switch {
+		case c.fits && (o.State != OfferDeclinedByVersion || o.Named == ""):
+			t.Errorf("%s naming %#04x: %+v, want a decline by version", c.offer, c.named, o)
+		case !c.fits && (o.State != OfferFailed || o.Named != "" || o.Why == "" || o.Addr.IsValid() || o.Version != "" || o.CipherSuite != ""):
+			t.Errorf("%s naming %#04x: %+v, want a failure with a reason and nothing else", c.offer, c.named, o)
+		}
+	}
+}
+
+func TestWhichVersionsAServerCanHaveNamedWhenItDeclinedAnOffer(t *testing.T) {
+	// Written out here, offer by offer: a version is one a server can have named when
+	// it is below the lowest the offer held.
+	words := []string{"SSL 3.0", "TLS 1.0", "TLS 1.1", "TLS 1.2", "TLS 1.3", "", "TLS 1.9", "SSL 2.0", "tls 1.0", "TLS 1.0 ", "TLS 1.0\n"}
+	want := map[string][]string{
+		settings.TLSOffer10:     {"SSL 3.0"},
+		settings.TLSOffer11:     {"SSL 3.0", "TLS 1.0"},
+		settings.TLSOffer12:     {"SSL 3.0", "TLS 1.0", "TLS 1.1"},
+		settings.TLSOffer13:     {"SSL 3.0", "TLS 1.0", "TLS 1.1", "TLS 1.2"},
+		settings.TLSOfferRC4:    {"SSL 3.0"},
+		settings.TLSOffer3DES:   {"SSL 3.0"},
+		settings.TLSOfferRSAKex: {"SSL 3.0"},
+		"tls-0.9":               nil,
+		"":                      nil,
+	}
+	for _, offer := range settings.KnownTLSOffers() {
+		if _, ok := want[offer]; !ok {
+			t.Errorf("no expectation for the offer %s", offer)
+		}
+	}
+	for offer, fits := range want {
+		for _, w := range words {
+			if got, want := namedFits(offer, w), slices.Contains(fits, w); got != want {
+				t.Errorf("namedFits(%q, %q) = %v, want %v", offer, w, got, want)
+			}
+		}
+	}
+}
+
+func TestOnlyAnAcceptedOfferAnAlertOrANamedVersionShowsATLSServer(t *testing.T) {
+	for state, want := range map[OfferState]bool{
+		OfferAccepted: true, OfferDeclinedByAlert: true, OfferDeclinedByVersion: true,
+		OfferDeclinedByClose: false, OfferNoAnswer: false, OfferRefused: false, OfferFailed: false, OfferNotChecked: false,
+		"": false, "maybe": false,
+	} {
+		if got := showsTLS(state); got != want {
+			t.Errorf("showsTLS(%q) = %v, want %v", state, got, want)
+		}
+	}
+}
+
 func TestAnErrorIsNeverReadAsADeclineAndTheNextOfferIsStillAsked(t *testing.T) {
 	boom := errors.New("the server did not complete a TLS handshake: tls: first record does not look like a TLS handshake")
 	for name, answer := range map[string]func(string, int) (*transport.OfferResult, error){
@@ -461,6 +598,9 @@ func TestASilentPortThatWasNotSeenToBeTLSIsAskedOneOfferAndThenOnlyIfItAnsweredL
 		}, true, ""},
 		{"it answered with an alert", func(o string, p int) (*transport.OfferResult, error) {
 			return reply(o, p, transport.AnswerDeclinedByAlert), nil
+		}, true, ""},
+		{"it named a version below the offer", func(o string, p int) (*transport.OfferResult, error) {
+			return reply(o, p, transport.AnswerDeclinedByVersion), nil
 		}, true, ""},
 		{"it closed the connection", func(o string, p int) (*transport.OfferResult, error) {
 			return reply(o, p, transport.AnswerDeclinedByClose), nil

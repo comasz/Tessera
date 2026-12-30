@@ -422,7 +422,7 @@ func FuzzAnOffersRunAsksOnlyAboutPlainNamesAndTheOpenSilentPortsOfAServiceResult
 		}
 		svc := servicesOf(hostWith(name, mk(port1, kinds), mk(port2, kinds>>3)))
 		p := &fakeProber{offer: func(_ context.Context, _ string, port int, offer string) (*transport.OfferResult, error) {
-			switch answers % 5 {
+			switch answers % 6 {
 			case 0:
 				return reply(offer, port, transport.AnswerAccepted), nil
 			case 1:
@@ -431,6 +431,8 @@ func FuzzAnOffersRunAsksOnlyAboutPlainNamesAndTheOpenSilentPortsOfAServiceResult
 				return reply(offer, port, transport.AnswerDeclinedByClose), nil
 			case 3:
 				return nil, errNotTLS
+			case 4:
+				return reply(offer, port, transport.AnswerDeclinedByVersion), nil
 			}
 			return nil, errNoConnection
 		}}
@@ -525,11 +527,13 @@ func FuzzWhatAServerAndATransportSayInAnOfferIsCleanAndBounded(f *testing.F) {
 					o.Version != plainN(o.Version, maxNameText) || o.CipherSuite != plainN(o.CipherSuite, maxNameText)
 				switch o.State {
 				case OfferAccepted:
-					bad = bad || o.Version == "" || o.CipherSuite == "" || !o.Addr.IsValid() || o.Why != ""
+					bad = bad || o.Version == "" || o.CipherSuite == "" || !o.Addr.IsValid() || o.Why != "" || o.Named != ""
 				case OfferDeclinedByAlert, OfferDeclinedByClose:
-					bad = bad || o.Version != "" || o.CipherSuite != "" || !o.Addr.IsValid() || o.Why != ""
+					bad = bad || o.Version != "" || o.CipherSuite != "" || !o.Addr.IsValid() || o.Why != "" || o.Named != ""
+				case OfferDeclinedByVersion:
+					bad = bad || o.Version != "" || o.CipherSuite != "" || !o.Addr.IsValid() || o.Why != "" || !namedFits(o.Offer, o.Named)
 				case OfferNoAnswer, OfferRefused, OfferFailed, OfferNotChecked:
-					bad = bad || o.Version != "" || o.CipherSuite != "" || o.Addr.IsValid() || o.Why == ""
+					bad = bad || o.Version != "" || o.CipherSuite != "" || o.Addr.IsValid() || o.Why == "" || o.Named != ""
 				default:
 					bad = true
 				}
@@ -538,7 +542,7 @@ func FuzzWhatAServerAndATransportSayInAnOfferIsCleanAndBounded(f *testing.F) {
 				}
 			}
 		}
-		if res != nil && res.Answer != transport.AnswerAccepted && res.Answer != transport.AnswerDeclinedByAlert && res.Answer != transport.AnswerDeclinedByClose && out.Count(OfferFailed) == 0 {
+		if res != nil && res.Answer != transport.AnswerAccepted && res.Answer != transport.AnswerDeclinedByAlert && res.Answer != transport.AnswerDeclinedByClose && res.Answer != transport.AnswerDeclinedByVersion && out.Count(OfferFailed) == 0 {
 			t.Fatalf("answer %d was read as an answer", res.Answer)
 		}
 	})

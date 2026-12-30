@@ -1057,7 +1057,7 @@ func (v *recordCheck) portOffers(p string, pr PortOffers, offers []string, nameE
 		case OfferNoAnswer, OfferRefused, OfferNotChecked:
 			ended = true
 		}
-		if k == 0 && !pr.TLSSeen && o.State != OfferAccepted && o.State != OfferDeclinedByAlert {
+		if k == 0 && !pr.TLSSeen && !showsTLS(o.State) {
 			ended = true
 		}
 	}
@@ -1068,7 +1068,7 @@ func (v *recordCheck) portOffers(p string, pr PortOffers, offers []string, nameE
 func (v *recordCheck) offerResult(p string, o OfferResult) {
 	answered := false
 	switch o.State {
-	case OfferAccepted, OfferDeclinedByAlert, OfferDeclinedByClose:
+	case OfferAccepted, OfferDeclinedByAlert, OfferDeclinedByClose, OfferDeclinedByVersion:
 		answered = true
 	case OfferNoAnswer, OfferRefused, OfferFailed, OfferNotChecked:
 	default:
@@ -1084,6 +1084,13 @@ func (v *recordCheck) offerResult(p string, o OfferResult) {
 		v.addr(p+".addr", o.Addr)
 	} else if o.Addr.IsValid() {
 		v.fail(p+".addr", "gives an address for an offer the server did not answer")
+	}
+	// A version a server named belongs to one kind of decline, and is below the offer.
+	switch {
+	case o.State == OfferDeclinedByVersion && !namedFits(o.Offer, o.Named):
+		v.fail(p+".named_version", "is not a version a server can have named when it declined this offer")
+	case o.State != OfferDeclinedByVersion && o.Named != "":
+		v.fail(p+".named_version", "gives a version a server named for an offer it did not decline by version")
 	}
 	if o.State != OfferAccepted {
 		if o.Version != "" {

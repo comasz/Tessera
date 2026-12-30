@@ -118,12 +118,19 @@ func FuzzWhatAServerAndAResolverSayLeavesARunThatCanBeKept(f *testing.F) {
 			// server could have chosen under the offer, or numbers that are not, which
 			// the step must not read as an acceptance; an answer can also be for
 			// another offer than the one asked.
-			answers := []transport.Answer{transport.AnswerAccepted, transport.AnswerDeclinedByAlert, transport.AnswerDeclinedByClose, 0}
+			answers := []transport.Answer{transport.AnswerAccepted, transport.AnswerDeclinedByAlert, transport.AnswerDeclinedByClose, transport.AnswerDeclinedByVersion, 0}
 			r := &transport.OfferResult{Offer: offer, Addr: addrs[len(addrs)-1], Port: uint16(port), Answer: answers[(int(shape)+int(mode)+len(offer))%len(answers)]} //nolint:gosec // test ports are small
 			if r.Answer == transport.AnswerAccepted {
 				r.Version, r.CipherSuite = chosenFor[offer][0], chosenFor[offer][1]
 				if shape&2 != 0 {
 					r.Version, r.CipherSuite = uint16(shape)<<8|uint16(mode), uint16(len(banner)&0xffff) //nolint:gosec // masked to 16 bits
+				}
+			}
+			if r.Answer == transport.AnswerDeclinedByVersion {
+				// A version below the offer, or a number a server cannot have named.
+				r.Named = namedBelow[offer]
+				if shape&4 != 0 {
+					r.Named = uint16(shape)<<8 | uint16(mode) //nolint:gosec // masked to 16 bits
 				}
 			}
 			if shape&1 != 0 && mode&1 != 0 {

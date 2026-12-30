@@ -25,6 +25,18 @@ var chosenFor = map[string][2]uint16{
 	settings.TLSOfferRSAKex: {tls.VersionTLS12, tls.TLS_RSA_WITH_AES_128_GCM_SHA256},
 }
 
+// What a server that names a version instead says, as the real door words it: a
+// version below the lowest the offer held, one of SSL 3.0 to TLS 1.2.
+var namedBelow = map[string]uint16{
+	settings.TLSOffer10:     0x0300,
+	settings.TLSOffer11:     0x0301,
+	settings.TLSOffer12:     0x0302,
+	settings.TLSOffer13:     0x0303,
+	settings.TLSOfferRC4:    0x0300,
+	settings.TLSOffer3DES:   0x0300,
+	settings.TLSOfferRSAKex: 0x0300,
+}
+
 // byHost gives each name the answer written for the offer it is put, and a decline
 // by an alert for the rest.
 func byHost(answers map[string]map[string]transport.Answer) func(context.Context, string, int, string) (*transport.OfferResult, error) {

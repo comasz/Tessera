@@ -170,17 +170,21 @@ func TestAPortIsOnlyAskedAboutWhenItIsOpenAndItsServerSaidNothing(t *testing.T) 
 	t.Fatal("selectSilent not found")
 }
 
-func TestOnlyAnAcceptedOfferOrATLSAlertShowsAServerThatTheServiceRunDidNotSeeToBeTLS(t *testing.T) {
+func TestOnlyAnAcceptedOfferAnAlertOrANamedVersionShowsAServerThatTheServiceRunDidNotSeeToBeTLS(t *testing.T) {
 	// A port stops being asked after its first offer unless the server is shown to
 	// speak TLS: the one assignment that sets confirmed is under the condition that
-	// the offer was accepted or answered with an alert, and the port is left after
-	// an offer when it is still not confirmed.
+	// the offer shows TLS (accepted, answered with an alert, or answered by naming a
+	// version, which is what showsTLS says), and the port is left after an offer when
+	// it is still not confirmed. The stored record is held to the same rule by the
+	// same function, so that the two cannot come apart.
+	foundPut := false
 	for _, f := range parseSource(t) {
 		for _, d := range f.Decls {
 			fn, ok := d.(*ast.FuncDecl)
 			if !ok || fn.Name.Name != "putPort" {
 				continue
 			}
+			foundPut = true
 			var assigns []string
 			var conds []string
 			ast.Inspect(fn, func(n ast.Node) bool {
@@ -204,22 +208,41 @@ func TestOnlyAnAcceptedOfferOrATLSAlertShowsAServerThatTheServiceRunDidNotSeeToB
 				t.Errorf("confirmed is set to %v, want p.tlsSeen and then true", assigns)
 			}
 			joined := strings.Join(conds, "\n")
-			for _, want := range []string{"res.State == OfferAccepted || res.State == OfferDeclinedByAlert", "case !confirmed", "case r == reachPort"} {
+			for _, want := range []string{"showsTLS(res.State)", "case !confirmed", "case r == reachPort"} {
 				if !strings.Contains(joined, want) {
 					t.Errorf("putPort has no condition %q", want)
 				}
 			}
-			return
 		}
 	}
-	t.Fatal("putPort not found")
+	if !foundPut {
+		t.Fatal("putPort not found")
+	}
+	// The record asks the same function whether the first offer of a silent port
+	// shows TLS, and nothing says it otherwise.
+	found := false
+	for _, f := range parseSource(t) {
+		for _, d := range f.Decls {
+			if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == "portOffers" {
+				ast.Inspect(fn, func(n ast.Node) bool {
+					if is, ok := n.(*ast.IfStmt); ok && types.ExprString(is.Cond) == "k == 0 && !pr.TLSSeen && !showsTLS(o.State)" {
+						found = true
+					}
+					return true
+				})
+			}
+		}
+	}
+	if !found {
+		t.Error("the record does not decide which offer ends a silent port by showsTLS")
+	}
 }
 
 func TestAnOffersRunReadsOfATransportAnswerOnlyWhatItAskedWhatItSaidAndWhereItWasMade(t *testing.T) {
 	// The numbers of a version and a suite are never read: the words come from the
 	// transport's own methods, so this package needs nothing that names a TLS
 	// constant.
-	const want = "a.Addr,a.Answer,a.CipherSuiteName,a.Offer,a.VersionName"
+	const want = "a.Addr,a.Answer,a.CipherSuiteName,a.NamedVersionName,a.Offer,a.VersionName"
 	if got := fieldsRead(t, "putOne", "a"); got != want {
 		t.Errorf("putOne reads %s of an answer, want %s", got, want)
 	}
