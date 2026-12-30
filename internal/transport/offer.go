@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -152,6 +153,13 @@ const (
 	// protocol often do this, but so does a server that is overloaded, so it is
 	// weaker evidence than an alert.
 	AnswerDeclinedByClose
+	// AnswerDeclinedByVersion means the server answered the hello with a ServerHello
+	// that names a protocol version below the lowest the offer held, and the client
+	// ended the handshake. It is how a server written to RFC 5246 appendix E says
+	// no: it picks the highest version it has that is not above the client's, so a
+	// TLS 1.0 server that is offered TLS 1.2 alone says it will speak TLS 1.0. The
+	// version it named is in OfferResult.Named.
+	AnswerDeclinedByVersion
 )
 
 // String says in words how the server answered.
@@ -165,6 +173,8 @@ func (a Answer) String() string {
 		return "the server answered with an alert that says it cannot agree"
 	case AnswerDeclinedByClose:
 		return "the server closed the connection without an alert"
+	case AnswerDeclinedByVersion:
+		return "the server named a protocol version below the lowest the offer held"
 	}
 	return "unknown"
 }
@@ -184,6 +194,11 @@ type OfferResult struct {
 	// always within what the offer held.
 	Version     uint16
 	CipherSuite uint16
+	// Named is the protocol version a server said it would speak, as the number it
+	// sent. It is set only when the answer is AnswerDeclinedByVersion, and then it is
+	// one of SSL 3.0 to TLS 1.2 and below the lowest version the offer held. It is a
+	// version the server named and not one it negotiated: no handshake was made at it.
+	Named uint16
 }
 
 // Accepted reports that the server completed a handshake under the offer.
@@ -211,6 +226,28 @@ func (r *OfferResult) CipherSuiteName() string {
 	return tls.CipherSuiteName(r.CipherSuite)
 }
 
+// versionSSL30 is the number SSL 3.0 goes by on the wire. The tls package keeps a
+// constant for it that is marked deprecated, since it speaks nothing older than TLS
+// 1.0, but a server may still name it.
+const versionSSL30 uint16 = 0x0300
+
+// NamedVersionName is the version a server named, in words, such as "TLS 1.0" or
+// "SSL 3.0". It is empty unless the answer is a decline by version, and for a number
+// that no server of that kind names. It is produced here from a number, so nothing a
+// server said is in it.
+func (r *OfferResult) NamedVersionName() string {
+	if r.Answer != AnswerDeclinedByVersion {
+		return ""
+	}
+	switch r.Named {
+	case versionSSL30:
+		return "SSL 3.0"
+	case tls.VersionTLS10, tls.VersionTLS11, tls.VersionTLS12:
+		return tls.VersionName(r.Named)
+	}
+	return ""
+}
+
 // Offer puts one fixed offer to the TLS server on host and port and reports
 // whether it completed a handshake. Nothing is sent after the handshake: no
 // request, no data. A server that completed it is asked nothing more, and a
@@ -226,7 +263,9 @@ func (r *OfferResult) CipherSuiteName() string {
 // error wrapping ErrRefused and no connection is made.
 //
 // A server that says it cannot agree answers with a result whose Answer says
-// how; that is an answer, not an error. An error means the question was not
+// how; that is an answer, not an error. One way is to name a version below the
+// lowest the offer held, which the client takes as a no and ends the handshake
+// with an alert; the version it named is in the result. An error means the question was not
 // answered: the connection could not be made, the server is not TLS, it did not
 // finish in time, it answered with an alert that is not a refusal of the offer, or
 // the context ended. Callers must not read an error as "declined".
@@ -257,7 +296,11 @@ func (p *Prober) Offer(ctx context.Context, host string, port int, offer string)
 			if err != nil {
 				a, ok := declineOf(err)
 				if !ok {
-					return err
+					var named uint16
+					if named, ok = lowerVersionOf(err, spec.min); !ok {
+						return err
+					}
+					a, res.Named = AnswerDeclinedByVersion, named
 				}
 				res.Answer = a
 			} else {
@@ -345,6 +388,59 @@ func declineOf(err error) (Answer, bool) {
 		return AnswerDeclinedByClose, true
 	}
 	return AnswerNone, false
+}
+
+// versionErrorText is how the tls package starts the error it makes when a server
+// names a protocol version the client did not offer. The number follows, as the
+// digits of a hexadecimal number, and nothing follows it.
+const versionErrorText = "tls: server selected unsupported protocol version "
+
+// lowerVersionOf says whether err is the client ending a handshake because the
+// server named a protocol version below lowest, the lowest version the offer held,
+// and gives the version it named.
+//
+// The tls package reports this as a plain error that holds only the number, and
+// there is no other way to get it from there: the client has already decided
+// before it gives anything back. So the number is read out of that one message,
+// and only if the message is exactly the one the package writes, from an error the
+// client made and not one that came from the network, and the number is written
+// the way the package writes it (lower case digits, no zeros in front, no more
+// than four digits). Any other error, or another wording after a change of the tls
+// package, is not read, so the offer ends as one that was not answered, which is
+// the safe side. A test makes a real handshake against a server that names a
+// lower version, so a change of wording is seen the day the toolchain moves.
+//
+// A server names a version for itself and nothing in the message is its text. A
+// number counts only if it is SSL 3.0 or a TLS version below the lowest offered: a
+// server that names one above what the client offered, or a number that is no
+// version, did not say it would speak something older.
+func lowerVersionOf(err error, lowest uint16) (uint16, bool) {
+	if err == nil {
+		return 0, false
+	}
+	var oe *net.OpError
+	if errors.As(err, &oe) {
+		return 0, false
+	}
+	root := err
+	for u := errors.Unwrap(root); u != nil; u = errors.Unwrap(root) {
+		root = u
+	}
+	digits, ok := strings.CutPrefix(root.Error(), versionErrorText)
+	if !ok {
+		return 0, false
+	}
+	// Sixteen bits keeps it to four digits and refuses an empty string and a sign;
+	// writing it back keeps it to the form the package writes.
+	n, perr := strconv.ParseUint(digits, 16, 16)
+	if perr != nil || strconv.FormatUint(n, 16) != digits {
+		return 0, false
+	}
+	named := uint16(n) //nolint:gosec // parsed with 16 bits, so it fits
+	if named < versionSSL30 || named >= lowest {
+		return 0, false
+	}
+	return named, true
 }
 
 // alertFrom returns the number of the TLS alert the server sent, if err says it

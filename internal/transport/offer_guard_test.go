@@ -262,7 +262,7 @@ func TestAnOfferNeverWritesAndImportsNothingNew(t *testing.T) {
 		imports = append(imports, strings.Trim(im.Path.Value, `"`))
 	}
 	want := []string{
-		"context", "crypto/tls", "errors", "fmt", "io", "net", "net/netip", "reflect", "strings", "syscall",
+		"context", "crypto/tls", "errors", "fmt", "io", "net", "net/netip", "reflect", "strconv", "strings", "syscall",
 		"github.com/comasz/tessera/internal/settings",
 	}
 	slices.Sort(imports)
