@@ -264,3 +264,40 @@ func TestTheWordsForAVersionAServerNamed(t *testing.T) {
 		t.Fatalf("a decline by version says it negotiated: %q %q", r.VersionName(), r.CipherSuiteName())
 	}
 }
+
+// helloOf is the first record a client sends when it makes the offer: a real hello
+// from the tls package, taken off the wire.
+func helloOf(t *testing.T, spec offerSpec) []byte {
+	t.Helper()
+	client, server := net.Pipe()
+	defer func() { _ = server.Close() }()
+	go func() {
+		defer func() { _ = client.Close() }()
+		cfg := &tls.Config{MinVersion: spec.min, MaxVersion: spec.max, CipherSuites: spec.suites, InsecureSkipVerify: true} //nolint:gosec // a hello is all that is read from this
+		_ = tls.Client(client, cfg).HandshakeContext(t.Context())
+	}()
+	_ = server.SetDeadline(time.Now().Add(5 * time.Second))
+	record, err := readRecordFrom(server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return record
+}
+
+func TestTheStandInForAnOldServerReadsTheLowestVersionOfEveryRealOffer(t *testing.T) {
+	for _, spec := range offerSpecs() {
+		if got, want := lowestVersionInHello(helloOf(t, spec)), lowestOffered[spec.name]; got != want {
+			t.Errorf("%s: the lowest version in the hello is %#04x, want %#04x", spec.name, got, want)
+		}
+	}
+	// A hello that cannot be read offers nothing, and no server names a version for it.
+	hello := helloOf(t, offerSpecs()[0])
+	for name, record := range map[string][]byte{
+		"empty": nil, "a header": hello[:5], "cut short": hello[:40], "cut inside the extensions": hello[:len(hello)-3],
+		"not a hello": append([]byte{0x16, 3, 1, 0, 6, 2, 0, 0, 2, 3, 3}, 0), "an alert": {0x15, 3, 3, 0, 2, 2, 40},
+	} {
+		if got := lowestVersionInHello(record); got != 0 {
+			t.Errorf("%s: read as %#04x", name, got)
+		}
+	}
+}
