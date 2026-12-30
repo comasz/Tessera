@@ -244,6 +244,71 @@ func offersRun(t testing.TB) Run {
 	return run
 }
 
+// versionsRun is a run in which servers decline by naming a version, over two names
+// with one service port each (443) and the offers tls-1.0, tls-1.1, tls-1.2 and
+// suites-rc4:
+//
+//	a.example.com  TLS seen on 443: tls-1.0 is accepted, and the other three offers
+//	               are declined by a version named, TLS 1.0 for tls-1.1, TLS 1.1 for
+//	               tls-1.2 and SSL 3.0 for suites-rc4
+//	e.example.com  silent without TLS on 443, like a server that speaks only SSL 3.0:
+//	               it names SSL 3.0 to every offer, and the first of them shows a TLS
+//	               server, so every offer is put
+func versionsRun(t testing.TB) Run {
+	t.Helper()
+	e := newRunEnv(t)
+	e.p.banner = func(_ context.Context, _ string, port int) (*transport.Banner, error) {
+		return &transport.Banner{Addr: docAddr, Port: uint16(port)}, nil //nolint:gosec // test ports are small
+	}
+	e.p.handshake = func(ctx context.Context, host string, port int) (*transport.Handshake, error) {
+		if host == "a.example.com" {
+			return tlsServer(testCert(host, host), nil)(ctx, host, port)
+		}
+		return nil, errNotTLS
+	}
+	e.p.page = func(context.Context, string, int, bool) (*transport.Page, error) { return nil, errNoConnection }
+	e.p.offer = func(_ context.Context, host string, port int, offer string) (*transport.OfferResult, error) {
+		named := func(v uint16) (*transport.OfferResult, error) {
+			r := reply(offer, port, transport.AnswerDeclinedByVersion)
+			r.Named = v
+			return r, nil
+		}
+		switch host + "/" + offer {
+		case "a.example.com/tls-1.0":
+			return reply(offer, port, transport.AnswerAccepted), nil
+		case "a.example.com/tls-1.1":
+			return named(0x0301)
+		case "a.example.com/tls-1.2":
+			return named(0x0302)
+		}
+		return named(0x0300)
+	}
+	cfg := runCfg()
+	cfg.Services = serviceCfg(443)
+	cfg.Web.Endpoints = nil
+	cfg.TLS = offerCfg(settings.TLSOffer10, settings.TLSOffer11, settings.TLSOffer12, settings.TLSOfferRC4)
+	run, err := e.enumerate(t.Context(), planOf("a.example.com", "e.example.com"), cfg)
+	if err != nil {
+		t.Fatalf("the run that the tests start from failed: %v", err)
+	}
+	// Guard the fixture: the tests index into it.
+	var got []string
+	for _, h := range run.TLS.Result.Hosts {
+		for _, o := range h.Ports[0].Offers {
+			got = append(got, h.Name+"/"+o.Offer+"="+string(o.State)+":"+o.Named)
+		}
+	}
+	want := "a.example.com/tls-1.0=accepted: a.example.com/tls-1.1=declined-version:TLS 1.0 a.example.com/tls-1.2=declined-version:TLS 1.1 a.example.com/suites-rc4=declined-version:SSL 3.0 " +
+		"e.example.com/tls-1.0=declined-version:SSL 3.0 e.example.com/tls-1.1=declined-version:SSL 3.0 e.example.com/tls-1.2=declined-version:SSL 3.0 e.example.com/suites-rc4=declined-version:SSL 3.0"
+	if strings.Join(got, " ") != want {
+		t.Fatalf("the versions fixture changed:\n got %s\nwant %s", strings.Join(got, " "), want)
+	}
+	if h := run.TLS.Result.Hosts[1]; h.Ports[0].TLSSeen || run.TLS.Result.Offers != 8 {
+		t.Fatalf("e was not a silent port with no TLS seen, or the offers put are %d, not 8", run.TLS.Result.Offers)
+	}
+	return run
+}
+
 // stoppedRun is a run cut short in the service step by the end of its context.
 func stoppedRun(t testing.TB, step string) Run {
 	t.Helper()
@@ -293,11 +358,12 @@ func encoded(t testing.TB, r Run) []byte {
 
 func TestARunIsKeptAndReadBackExactly(t *testing.T) {
 	for name, run := range map[string]Run{
-		"a rich run":                     richRun(t),
-		"a run cut short in liveness":    stoppedRun(t, "liveness"),
-		"a run cut short in the service": stoppedRun(t, "services"),
-		"a run cut short in the offers":  stoppedRun(t, "tls"),
-		"a run with every offer state":   offersRun(t),
+		"a rich run":                         richRun(t),
+		"a run cut short in liveness":        stoppedRun(t, "liveness"),
+		"a run cut short in the service":     stoppedRun(t, "services"),
+		"a run cut short in the offers":      stoppedRun(t, "tls"),
+		"a run with every offer state":       offersRun(t),
+		"a run whose servers name a version": versionsRun(t),
 	} {
 		b := encoded(t, run)
 		back, err := DecodeRun(b)
@@ -886,6 +952,37 @@ func TestARecordThatLacksTheOffersStepIsNotARecordAnyMore(t *testing.T) {
 	}
 	if _, err := DecodeRun(old); !errors.Is(err, ErrBadRecord) {
 		t.Errorf("a record with no tls part: got %v, want ErrBadRecord", err)
+	}
+}
+
+func TestADeclineByVersionIsKeptWithTheVersionNamedAndNoVersionAccepted(t *testing.T) {
+	run := versionsRun(t)
+	if err := run.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	b := string(encoded(t, run))
+	for _, s := range []string{`"state":"declined-version"`, `"named_version":"TLS 1.0"`, `"named_version":"TLS 1.1"`, `"named_version":"SSL 3.0"`} {
+		if !strings.Contains(b, s) {
+			t.Errorf("the record lacks %s", s)
+		}
+	}
+	// Every offer has the field, empty where the server did not name one, so a record
+	// is written one way; the only version kept as accepted is the one that was.
+	if n := strings.Count(b, `"named_version":""`); n != 1 {
+		t.Errorf("%d offers have no version named, want 1 (the accepted one)", n)
+	}
+	if n := strings.Count(b, `"version":"TLS 1.0"`); n != 1 {
+		t.Errorf("TLS 1.0 is kept as accepted %d times, want once", n)
+	}
+	// Records are read in the one form they are written, so one written before the
+	// field was added is refused, not filled in, as one without the offers step is.
+	kept := string(encoded(t, offersRun(t)))
+	old := strings.ReplaceAll(kept, `,"named_version":""`, "")
+	if old == kept || strings.Contains(old, "named_version") {
+		t.Fatal("the test did not take the field out of the record")
+	}
+	if _, err := DecodeRun([]byte(old)); !errors.Is(err, ErrBadRecord) {
+		t.Errorf("a record with no named_version on its offers: got %v, want ErrBadRecord", err)
 	}
 }
 

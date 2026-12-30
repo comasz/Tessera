@@ -45,6 +45,13 @@ const (
 	// this, and so does a server that is overloaded, so it is weaker evidence than an
 	// alert.
 	OfferDeclinedByClose OfferState = "declined-closed"
+	// OfferDeclinedByVersion means the server answered the offer by naming a protocol
+	// version below the lowest the offer held, and the client ended the handshake.
+	// It is how a server that speaks only an older version says no, instead of with an
+	// alert, so it is as plain a no as an alert is. Named says which version the
+	// server named. The server did not complete a handshake at it, so it is a version
+	// the server said it would speak, not one it was seen to accept.
+	OfferDeclinedByVersion OfferState = "declined-version"
 	// OfferNoAnswer means nothing accepted a connection on the port. The offer never
 	// reached a server.
 	OfferNoAnswer OfferState = "no-answer"
@@ -84,6 +91,12 @@ type OfferResult struct {
 	// are produced from numbers, not read from the server.
 	Version     string `json:"version"`
 	CipherSuite string `json:"cipher_suite"`
+	// Named is the protocol version a server named when it declined the offer, in
+	// words ("SSL 3.0", "TLS 1.0"). It is set only for an offer declined by version, it
+	// is always below the lowest version the offer held, and it is produced from a
+	// number, not read from the server. It is never a version the server accepted:
+	// Version is empty for such an offer.
+	Named string `json:"named_version"`
 }
 
 // PortOffers is what a TLS offers run found out about one port of one name.
@@ -163,6 +176,33 @@ var versionsOf = map[string][]string{
 	settings.TLSOfferRC4:    {"TLS 1.0", "TLS 1.1", "TLS 1.2"},
 	settings.TLSOffer3DES:   {"TLS 1.0", "TLS 1.1", "TLS 1.2"},
 	settings.TLSOfferRSAKex: {"TLS 1.0", "TLS 1.1", "TLS 1.2"},
+}
+
+// versionRanks lists the versions a server can name, from the oldest, in words. An
+// offer holds versions from the one it starts at, which is the first in its list in
+// versionsOf.
+var versionRanks = []string{"SSL 3.0", "TLS 1.0", "TLS 1.1", "TLS 1.2", "TLS 1.3"}
+
+// namedFits says whether a version, in words, is one a server can have named when
+// it declined the offer by version: one the offer did not hold, below the lowest it
+// did. A server that names a version above the offer, or a word that is no version,
+// has not said it will speak something older.
+func namedFits(offer, named string) bool {
+	held := versionsOf[offer]
+	if len(held) == 0 {
+		return false
+	}
+	got := slices.Index(versionRanks, named)
+	return got >= 0 && got < slices.Index(versionRanks, held[0])
+}
+
+// showsTLS says whether an offer in this state shows that a TLS server is on the
+// port: a completed handshake, an alert and a version named in a hello are each a
+// TLS server speaking. A close and every state where nothing was answered are not.
+// The run uses it to decide whether to go on asking a port nobody saw TLS on, and
+// the stored record is held to the same rule.
+func showsTLS(s OfferState) bool {
+	return s == OfferAccepted || s == OfferDeclinedByAlert || s == OfferDeclinedByVersion
 }
 
 // tls13Suites are the only cipher suites TLS 1.3 has. They are the ones an
@@ -532,8 +572,9 @@ func (o *offerer) putPort(ctx context.Context, name string, p offerPort) (PortOf
 		if r == reachName {
 			return pr, true
 		}
-		if res.State == OfferAccepted || res.State == OfferDeclinedByAlert {
-			// A completed handshake and a TLS alert are both a TLS server speaking.
+		if showsTLS(res.State) {
+			// A completed handshake, a TLS alert and a version named in a hello are each a
+			// TLS server speaking.
 			confirmed = true
 		}
 		var why string
@@ -583,6 +624,16 @@ func (o *offerer) putOne(ctx context.Context, name string, port int, offer strin
 		res.State = OfferDeclinedByAlert
 	case transport.AnswerDeclinedByClose:
 		res.State = OfferDeclinedByClose
+	case transport.AnswerDeclinedByVersion:
+		// A server can only name a version below what the offer held. A word for one
+		// that is not is not a decline of this offer, whatever put it there.
+		named := a.NamedVersionName()
+		if !namedFits(offer, named) {
+			res.State, res.Why = OfferFailed, "the transport reported a version that this offer cannot have been declined with"
+			return res, reachNone
+		}
+		res.State = OfferDeclinedByVersion
+		res.Named = named
 	default:
 		// The transport never returns this; a result nobody filled in claims nothing.
 		res.State, res.Why = OfferFailed, "the transport gave no answer to this offer"

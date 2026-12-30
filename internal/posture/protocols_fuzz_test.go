@@ -22,7 +22,7 @@ func FuzzTheProtocolCheckNeverClaimsWhatTheOffersDoNotShow(f *testing.F) {
 	f.Add([]byte{0, 3, 3, 3, 3, 3, 3}, []byte{255, 255, 255, 255, 255, 255, 255}, []byte{255, 255, 255, 255, 255, 255, 255}, "\x00\xff\n", uint8(1), uint8(1), uint8(5), uint8(0), uint8(127), uint8(0), uint8(0))
 	f.Fuzz(func(t *testing.T, states, versions, suites []byte, text string, addrMask, seenBits, usualKind, usualAddr, omit, evidence, chars uint8) {
 		names := settings.KnownTLSOffers()
-		kinds := []enum.OfferState{enum.OfferAccepted, enum.OfferDeclinedByAlert, enum.OfferDeclinedByClose, enum.OfferNoAnswer, enum.OfferRefused, enum.OfferFailed, enum.OfferNotChecked}
+		kinds := []enum.OfferState{enum.OfferAccepted, enum.OfferDeclinedByAlert, enum.OfferDeclinedByClose, enum.OfferDeclinedByVersion, enum.OfferNoAnswer, enum.OfferRefused, enum.OfferFailed, enum.OfferNotChecked}
 		words := []string{"TLS 1.0", "TLS 1.1", "TLS 1.2", "TLS 1.3", "", "SSL 3.0", text}
 		suiteList := []string{suiteGCM, suiteRSACBC, suiteRC4, suite3DES, suiteRC4RSA, suite13, suiteECDHECBC, text, "TLS_" + text + "_RC4_" + text}
 		addrs := []netip.Addr{addr("192.0.2.10"), addr("192.0.2.11"), addr("2001:db8::1")}
@@ -44,6 +44,8 @@ func FuzzTheProtocolCheckNeverClaimsWhatTheOffersDoNotShow(f *testing.F) {
 			if o.State == enum.OfferAccepted {
 				o.Version = words[pick(versions, i, len(words))]
 				o.CipherSuite = suiteList[pick(suites, i, len(suiteList))]
+			} else if o.State == enum.OfferDeclinedByVersion {
+				o.Named = words[pick(versions, i, len(words))]
 			} else if o.State != enum.OfferDeclinedByAlert && o.State != enum.OfferDeclinedByClose {
 				o.Why = "not answered"
 			}
@@ -153,8 +155,13 @@ func FuzzTheProtocolCheckNeverClaimsWhatTheOffersDoNotShow(f *testing.F) {
 			}
 		}
 		d12, d13 := byName[settings.TLSOffer12], byName[settings.TLSOffer13]
+		// A server that named TLS 1.2 or 1.3 in declining an offer said it would speak one.
+		namedModern := false
+		for _, o := range offers {
+			namedModern = namedModern || (o.State == enum.OfferDeclinedByVersion && (o.Named == "TLS 1.2" || o.Named == "TLS 1.3"))
+		}
 		if got[titleOnlyOlder] {
-			ok := oneServer && !tlsSeen && declined(d12) && declined(d13) && !seen12 && !seen13 && (version("TLS 1.0") || version("TLS 1.1"))
+			ok := oneServer && !tlsSeen && declined(d12) && declined(d13) && !seen12 && !seen13 && (version("TLS 1.0") || version("TLS 1.1")) && !namedModern
 			if !ok {
 				t.Fatalf("only-older was said with nothing to show it: %+v (usual %+v)", offers, usual)
 			}

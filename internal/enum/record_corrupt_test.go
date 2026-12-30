@@ -633,6 +633,36 @@ func corruptions() []corruption {
 	add("tls.result.hosts.ports.offers.cipher_suite", "too long", func(r *Run) { of(r, 0, 0).CipherSuite = "TLS_" + tooLong(maxVersionText) }, tlsH0+".ports[0].offers[0].cipher_suite")
 	add("tls.result.hosts.ports.offers.cipher_suite", "given for an offer that was declined", func(r *Run) { of(r, 0, 1).CipherSuite = "TLS_RSA_WITH_AES_128_CBC_SHA" }, tlsH0+".ports[0].offers[1].cipher_suite")
 
+	// A version a server named when it declined an offer. The run is versionsRun, in
+	// which host 0 (a) has its offers accepted, declined naming TLS 1.0, TLS 1.1 and
+	// SSL 3.0, and host 1 (e) has all four declined naming SSL 3.0.
+	vsn := func(r *Run, h, k int) *OfferResult { return &r.TLS.Result.Hosts[h].Ports[0].Offers[k] }
+	const vsnH0, vsnH1 = "tls.result.hosts[0].ports[0].offers", "tls.result.hosts[1].ports[0].offers"
+	for _, c := range []struct{ why, named string }{
+		{"none", ""},
+		{"not a version", "TLS 1.9"},
+		{"a version with a line break", "TLS 1.0\n"},
+		{"in other case", "tls 1.0"},
+		{"the version the offer starts at", "TLS 1.1"},
+		{"a version above the offer", "TLS 1.2"},
+		{"TLS 1.3", "TLS 1.3"},
+	} {
+		addFrom("versions", "tls.result.hosts.ports.offers.named_version", c.why+", for an offer declined by version", func(r *Run) { vsn(r, 0, 1).Named = c.named }, vsnH0+"[1].named_version")
+	}
+	addFrom("versions", "tls.result.hosts.ports.offers.named_version", "a version a family of offers held", func(r *Run) { vsn(r, 0, 3).Named = "TLS 1.0" }, vsnH0+"[3].named_version")
+	addFrom("versions", "tls.result.hosts.ports.offers.named_version", "given for an offer that was accepted", func(r *Run) { vsn(r, 0, 0).Named = "SSL 3.0" }, vsnH0+"[0].named_version")
+	add("tls.result.hosts.ports.offers.named_version", "given for an offer that was declined by an alert", func(r *Run) { of(r, 0, 1).Named = "SSL 3.0" }, tlsH0+".ports[0].offers[1].named_version")
+	add("tls.result.hosts.ports.offers.named_version", "given for an offer that was declined by closing", func(r *Run) { of(r, 0, 3).Named = "SSL 3.0" }, tlsH0+".ports[0].offers[3].named_version")
+	add("tls.result.hosts.ports.offers.named_version", "given for an offer that failed", func(r *Run) { of(r, 1, 1).Named = "SSL 3.0" }, tlsH1+".ports[0].offers[1].named_version")
+	addFrom("versions", "tls.result.hosts.ports.offers.version", "given for an offer declined by version", func(r *Run) { vsn(r, 0, 1).Version = "TLS 1.0" }, vsnH0+"[1].version")
+	addFrom("versions", "tls.result.hosts.ports.offers.cipher_suite", "given for an offer declined by version", func(r *Run) { vsn(r, 0, 1).CipherSuite = "TLS_RSA_WITH_AES_128_CBC_SHA" }, vsnH0+"[1].cipher_suite")
+	addFrom("versions", "tls.result.hosts.ports.offers.why", "a reason for an offer declined by version", func(r *Run) { vsn(r, 0, 1).Why = "because" }, vsnH0+"[1].why")
+	addFrom("versions", "tls.result.hosts.ports.offers.addr", "unset for an offer declined by version", func(r *Run) { vsn(r, 0, 1).Addr = netip.Addr{} }, vsnH0+"[1].addr")
+	addFrom("versions", "tls.result.hosts.ports.offers.state", "an offer put after an offer that was not reached", func(r *Run) {
+		*vsn(r, 1, 1) = OfferResult{Offer: vsn(r, 1, 1).Offer, State: OfferNotChecked, Why: "x"}
+	}, vsnH1+"[2].state")
+	addFrom("versions", "tls.result.offers", "fewer than the offers that have an answer, among those declined by version", func(r *Run) { r.TLS.Result.Offers-- }, "tls.result.offers")
+
 	// Where the checking of a port or a name ends, nothing is put after it.
 	add("tls.result.hosts.ports.offers.state", "an offer answered after one that was not reached", func(r *Run) {
 		*of(r, 0, 1) = OfferResult{Offer: of(r, 0, 1).Offer, State: OfferNotChecked, Why: "x"}
@@ -664,7 +694,7 @@ func corruptions() []corruption {
 
 func TestEveryCorruptionOfARecordIsRefusedAndNamesTheField(t *testing.T) {
 	sources := map[string]Run{"": richRun(t), "liveness": stoppedRun(t, "liveness"), "services": stoppedRun(t, "services"),
-		"tls": stoppedRun(t, "tls"), "offers": offersRun(t)}
+		"tls": stoppedRun(t, "tls"), "offers": offersRun(t), "versions": versionsRun(t)}
 	cs := corruptions()
 	if len(cs) < 200 {
 		t.Fatalf("only %d corruptions: the table has been cut down", len(cs))

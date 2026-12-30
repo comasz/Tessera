@@ -122,16 +122,17 @@ func usualHandshakes(r enum.ServiceResult) map[usualKey]*enum.TLSInfo {
 // answered says the server replied to the offer, one way or the other.
 func answered(o enum.OfferResult) bool {
 	switch o.State {
-	case enum.OfferAccepted, enum.OfferDeclinedByAlert, enum.OfferDeclinedByClose:
+	case enum.OfferAccepted, enum.OfferDeclinedByAlert, enum.OfferDeclinedByClose, enum.OfferDeclinedByVersion:
 		return true
 	}
 	return false
 }
 
-// declined says the server replied to the offer with a no, by an alert or by
-// closing the connection. An offer that was not answered is not a decline.
+// declined says the server replied to the offer with a no: by an alert, by naming
+// a version below the offer, or by closing the connection. An offer that was not
+// answered is not a decline.
 func declined(o enum.OfferResult) bool {
-	return o.State == enum.OfferDeclinedByAlert || o.State == enum.OfferDeclinedByClose
+	return o.State == enum.OfferDeclinedByAlert || o.State == enum.OfferDeclinedByClose || o.State == enum.OfferDeclinedByVersion
 }
 
 // closed says the offer was declined by closing the connection, which is weaker
@@ -287,8 +288,10 @@ func (j *portJudge) versionsAgainstEachOther() {
 	switch {
 	// Only older versions: none of TLS 1.2 or 1.3 was taken through any offer, and the service
 	// run's own handshake did not take one either. That handshake cannot give less than
-	// TLS 1.2, so a port where one completed has it in seen and is left out here.
-	case legacy && !seen[versionTLS12] && !seen[versionTLS13] && declined(d12) && declined(d13):
+	// TLS 1.2, so a port where one completed has it in seen and is left out here. A
+	// server that named TLS 1.2 in declining an offer said it would speak it, and the
+	// claim is not made of it.
+	case legacy && !seen[versionTLS12] && !seen[versionTLS13] && declined(d12) && declined(d13) && !j.namedModern():
 		o, _ := j.accepted("", anyOffer)
 		facts := []Fact{
 			j.offerFact("Offer "+settings.TLSOffer13, answerWords(d13)),
@@ -353,10 +356,28 @@ func (j *portJudge) whereTLS12() string {
 
 // answerWords says how an offer was declined. It is only asked of offers that were.
 func answerWords(o enum.OfferResult) string {
-	if closed(o) {
+	switch {
+	case closed(o):
 		return "declined by closing the connection"
+	case o.State == enum.OfferDeclinedByVersion:
+		// The version is one of a short list of words written in the enum package. A
+		// record the registry refused could hold anything, and nothing of it is repeated.
+		if slices.Contains([]string{"SSL 3.0", versionTLS10, versionTLS11, versionTLS12, versionTLS13}, o.Named) {
+			return "declined by naming an older version (" + o.Named + ")"
+		}
+		return "declined by naming an older version"
 	}
 	return "declined with a TLS alert"
+}
+
+// namedModern says that a server, in declining an offer, named TLS 1.2 or 1.3: it
+// said it would speak a version that current clients can use. A validated record
+// cannot hold TLS 1.3 here, since a server names a version below the offer's, but a
+// check that is handed one reads it the same way.
+func (j *portJudge) namedModern() bool {
+	return slices.ContainsFunc(j.offers, func(o enum.OfferResult) bool {
+		return o.State == enum.OfferDeclinedByVersion && (o.Named == versionTLS12 || o.Named == versionTLS13)
+	})
 }
 
 // protocolNote is the fixed wording of one observation. Tessera writes every

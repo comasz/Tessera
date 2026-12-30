@@ -179,8 +179,8 @@ func TestEveryOfferIsAnsweredTheWayTheServerIsSetUp(t *testing.T) {
 				if !res.Accepted() {
 					// A modern TLS stack says no with an alert, and says nothing
 					// is negotiated.
-					if res.Answer != AnswerDeclinedByAlert || res.Version != 0 || res.CipherSuite != 0 ||
-						res.VersionName() != "" || res.CipherSuiteName() != "" {
+					if res.Answer != AnswerDeclinedByAlert || res.Version != 0 || res.CipherSuite != 0 || res.Named != 0 ||
+						res.VersionName() != "" || res.CipherSuiteName() != "" || res.NamedVersionName() != "" {
 						t.Errorf("%s: declined as %+v, want an alert and nothing negotiated", spec.name, res)
 					}
 					continue
@@ -197,6 +197,10 @@ func TestEveryOfferIsAnsweredTheWayTheServerIsSetUp(t *testing.T) {
 				}
 				if res.VersionName() == "" || strings.HasPrefix(res.CipherSuiteName(), "0x") {
 					t.Errorf("%s: names %q, %q", spec.name, res.VersionName(), res.CipherSuiteName())
+				}
+				// What was negotiated is not a version a server named instead.
+				if res.Named != 0 || res.NamedVersionName() != "" {
+					t.Errorf("%s: an accepted offer names a version: %#04x", spec.name, res.Named)
 				}
 			}
 			srv.settle(t)
@@ -884,7 +888,7 @@ func TestAResultThatWasNeverFilledInClaimsNothing(t *testing.T) {
 	if r.Accepted() || r.VersionName() != "" || r.CipherSuiteName() != "" {
 		t.Fatalf("a result with numbers and no answer names them: %q %q", r.VersionName(), r.CipherSuiteName())
 	}
-	for _, a := range []Answer{AnswerDeclinedByAlert, AnswerDeclinedByClose} {
+	for _, a := range []Answer{AnswerDeclinedByAlert, AnswerDeclinedByClose, AnswerDeclinedByVersion} {
 		r := OfferResult{Answer: a, Version: tls.VersionTLS12, CipherSuite: tls.TLS_RSA_WITH_RC4_128_SHA}
 		if r.Accepted() || r.VersionName() != "" || r.CipherSuiteName() != "" {
 			t.Fatalf("%v names what was negotiated", a)
@@ -898,7 +902,7 @@ func TestAResultThatWasNeverFilledInClaimsNothing(t *testing.T) {
 
 func TestEachAnswerHasItsOwnWordsAndNoneIsAnAcceptance(t *testing.T) {
 	seen := map[string]Answer{}
-	for _, a := range []Answer{AnswerNone, AnswerAccepted, AnswerDeclinedByAlert, AnswerDeclinedByClose, Answer(99)} {
+	for _, a := range []Answer{AnswerNone, AnswerAccepted, AnswerDeclinedByAlert, AnswerDeclinedByClose, AnswerDeclinedByVersion, Answer(99)} {
 		w := a.String()
 		if w == "" || strings.ContainsAny(w, "\r\n") {
 			t.Errorf("answer %d is %q", a, w)
@@ -1040,6 +1044,9 @@ func FuzzWhatAServerSendsAfterTheHelloLeavesAnErrorOrAConsistentAnswer(f *testin
 		{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 40},
 		{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 80},
 		{0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00},
+		serverHelloAt(0x0300),
+		serverHelloAt(0x0301),
+		serverHelloAt(0x0303),
 		{0x16, 0x03, 0x03, 0x00, 0x40, 1, 2, 3},
 		[]byte("HTTP/1.1 400 Bad Request\r\n\r\n"),
 		{0x17, 0x03, 0x03, 0x00, 0x00},
@@ -1065,8 +1072,20 @@ func FuzzWhatAServerSendsAfterTheHelloLeavesAnErrorOrAConsistentAnswer(f *testin
 		}
 		switch res.Answer {
 		case AnswerDeclinedByAlert, AnswerDeclinedByClose:
-			if res.Version != 0 || res.CipherSuite != 0 || res.Accepted() {
-				t.Fatalf("a decline that negotiated something: %+v", res)
+			if res.Version != 0 || res.CipherSuite != 0 || res.Named != 0 || res.Accepted() {
+				t.Fatalf("a decline that negotiated or named something: %+v", res)
+			}
+		case AnswerDeclinedByVersion:
+			// What a server named is below the lowest version offered, and is a version
+			// SSL 3.0 or a TLS one. Nothing was negotiated.
+			var lowest uint16
+			for _, s := range offerSpecs() {
+				if s.name == name {
+					lowest = s.min
+				}
+			}
+			if res.Version != 0 || res.CipherSuite != 0 || res.Accepted() || res.Named < 0x0300 || res.Named >= lowest || res.NamedVersionName() == "" {
+				t.Fatalf("a decline by version that is not one: %+v", res)
 			}
 		case AnswerAccepted:
 			// Noise cannot complete a handshake. If a fuzzed input ever does, it
