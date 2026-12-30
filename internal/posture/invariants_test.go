@@ -105,10 +105,10 @@ func TestOfTheEngineOnlyTheCheckRequestTheTierAndTheReasonsAreUsed(t *testing.T)
 func TestOfTheRunOnlyItsTypesAndStatesAreUsedAndNothingThatAsksOrStores(t *testing.T) {
 	// The types a check reads and the states of a step. No Enumerate, no Decode or
 	// Encode, no prober: a check reads a record and nothing more. The TLS protocols
-	// check reads the offers step (HostOffers, PortOffers, OfferResult and the three
+	// check reads the offers step (HostOffers, PortOffers, OfferResult and the four
 	// answers a server can give), and asks the one pure rule that tells which weak
 	// family a cipher suite belongs to (SuiteInFamily).
-	want := "CertInfo,EndpointResult,HeaderFact,HostOffers,OfferAccepted,OfferDeclinedByAlert,OfferDeclinedByClose,OfferResult,OffersResult,PortOffers,PortOpen,Result,Run,ServiceResult,Step,StepDone,StepInfo,StepLiveness,StepName,StepOff,StepServices,StepStopped,StepTLS,StepWeb,SuiteInFamily,TLSInfo,WebAnswered,WebPage,WebResult"
+	want := "CertInfo,EndpointResult,HeaderFact,HostOffers,OfferAccepted,OfferDeclinedByAlert,OfferDeclinedByClose,OfferDeclinedByVersion,OfferResult,OffersResult,PortOffers,PortOpen,Result,Run,ServiceResult,Step,StepDone,StepInfo,StepLiveness,StepName,StepOff,StepServices,StepStopped,StepTLS,StepWeb,SuiteInFamily,TLSInfo,WebAnswered,WebPage,WebResult"
 	if got := used(t, "enum"); got != want {
 		t.Errorf("uses enum.{%s}, want enum.{%s}", got, want)
 	}

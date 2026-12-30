@@ -295,7 +295,7 @@ func TestAnAnswerThatIsNotAnAcceptanceNeverMakesAWeaknessEvenIfItHoldsTheFields(
 	// A record that is read for what it says gives a version and a suite only to an
 	// accepted offer. A record that does otherwise is not one the check trusts, so
 	// the fields of an offer that was not accepted are never read.
-	for _, st := range []enum.OfferState{enum.OfferDeclinedByAlert, enum.OfferDeclinedByClose, enum.OfferNoAnswer, enum.OfferRefused, enum.OfferFailed, enum.OfferNotChecked, "", "accepted-ish"} {
+	for _, st := range []enum.OfferState{enum.OfferDeclinedByAlert, enum.OfferDeclinedByClose, enum.OfferDeclinedByVersion, enum.OfferNoAnswer, enum.OfferRefused, enum.OfferFailed, enum.OfferNotChecked, "", "accepted-ish"} {
 		bad := func(offer string) enum.OfferResult {
 			return enum.OfferResult{Offer: offer, State: st, Addr: addr("192.0.2.10"), Version: "TLS 1.0", CipherSuite: suiteRC4RSA, Why: "x"}
 		}
@@ -813,7 +813,7 @@ func TestAnAnswerWithNoAddressIsKeptWithoutAFactAboutWhereItCameFrom(t *testing.
 	}
 }
 
-func TestOnlyAnAlertOrACloseIsADeclineAndOnlyAnAcceptanceOrADeclineIsAnAnswer(t *testing.T) {
+func TestOnlyAnAlertACloseOrANamedVersionIsADeclineAndOnlyAnAcceptanceOrADeclineIsAnAnswer(t *testing.T) {
 	for _, tc := range []struct {
 		state                      enum.OfferState
 		answers, declines, isClose bool
@@ -821,6 +821,7 @@ func TestOnlyAnAlertOrACloseIsADeclineAndOnlyAnAcceptanceOrADeclineIsAnAnswer(t 
 		{enum.OfferAccepted, true, false, false},
 		{enum.OfferDeclinedByAlert, true, true, false},
 		{enum.OfferDeclinedByClose, true, true, true},
+		{enum.OfferDeclinedByVersion, true, true, false},
 		{enum.OfferNoAnswer, false, false, false},
 		{enum.OfferRefused, false, false, false},
 		{enum.OfferFailed, false, false, false},
