@@ -2,6 +2,7 @@ package posture
 
 import (
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -20,6 +21,12 @@ func FuzzTheProtocolCheckNeverClaimsWhatTheOffersDoNotShow(f *testing.F) {
 	f.Add([]byte{1, 1, 1, 1, 1, 1, 1}, []byte{0, 0, 0, 0, 0, 0, 0}, []byte{0, 0, 0, 0, 0, 0, 0}, "extra", uint8(0), uint8(0), uint8(0), uint8(0), uint8(7), uint8(0), uint8(255))
 	f.Add([]byte{0, 1, 1, 2, 0, 6, 5}, []byte{0, 1, 2, 3, 0, 1, 2}, []byte{0, 1, 2, 3, 4, 0, 1}, "TLS_RSA_WITH_RC4_128_SHA", uint8(0), uint8(0), uint8(1), uint8(2), uint8(0), uint8(3), uint8(16))
 	f.Add([]byte{0, 3, 3, 3, 3, 3, 3}, []byte{255, 255, 255, 255, 255, 255, 255}, []byte{255, 255, 255, 255, 255, 255, 255}, "\x00\xff\n", uint8(1), uint8(1), uint8(5), uint8(0), uint8(127), uint8(0), uint8(0))
+	// Servers that name a version: SSL 3.0 to every offer; TLS 1.0 to the offers above
+	// it with its own declined; TLS 1.1 the same; and each from two addresses.
+	f.Add([]byte{3, 3, 3, 3, 3, 3, 3}, []byte{5, 5, 5, 5, 5, 5, 5}, []byte{0, 0, 0, 0, 0, 0, 0}, "", uint8(0), uint8(0), uint8(0), uint8(0), uint8(0), uint8(7), uint8(255))
+	f.Add([]byte{1, 3, 3, 3, 1, 1, 1}, []byte{0, 0, 0, 0, 0, 0, 0}, []byte{0, 0, 0, 0, 0, 0, 0}, "", uint8(0), uint8(0), uint8(0), uint8(0), uint8(0), uint8(7), uint8(255))
+	f.Add([]byte{1, 1, 3, 3, 1, 1, 1}, []byte{0, 0, 1, 1, 0, 0, 0}, []byte{0, 0, 0, 0, 0, 0, 0}, "", uint8(0), uint8(0), uint8(0), uint8(0), uint8(0), uint8(7), uint8(255))
+	f.Add([]byte{3, 3, 3, 3, 3, 3, 3}, []byte{5, 0, 5, 1, 5, 0, 5}, []byte{0, 0, 0, 0, 0, 0, 0}, "", uint8(0b1010101), uint8(0), uint8(0), uint8(0), uint8(0), uint8(2), uint8(0))
 	f.Fuzz(func(t *testing.T, states, versions, suites []byte, text string, addrMask, seenBits, usualKind, usualAddr, omit, evidence, chars uint8) {
 		names := settings.KnownTLSOffers()
 		kinds := []enum.OfferState{enum.OfferAccepted, enum.OfferDeclinedByAlert, enum.OfferDeclinedByClose, enum.OfferDeclinedByVersion, enum.OfferNoAnswer, enum.OfferRefused, enum.OfferFailed, enum.OfferNotChecked}
@@ -135,10 +142,18 @@ func FuzzTheProtocolCheckNeverClaimsWhatTheOffersDoNotShow(f *testing.F) {
 			}
 		}
 
+		// A version a server named counts only on an offer declined by version, and only
+		// when it is exactly one of the words.
+		named := func(word string) bool {
+			return slices.ContainsFunc(offers, func(o enum.OfferResult) bool { return o.State == enum.OfferDeclinedByVersion && o.Named == word })
+		}
 		claims := []struct {
 			title string
 			ok    bool
 		}{
+			{titleNamedSSL30, named("SSL 3.0")},
+			{titleNamedTLS10, named("TLS 1.0") && !version("TLS 1.0")},
+			{titleNamedTLS11, named("TLS 1.1") && !version("TLS 1.1")},
 			{titleTLS10, version("TLS 1.0")},
 			{titleTLS11, version("TLS 1.1")},
 			{titleRC4, took(suiteHas("TLS_", "_RC4_"))},
@@ -152,6 +167,36 @@ func FuzzTheProtocolCheckNeverClaimsWhatTheOffersDoNotShow(f *testing.F) {
 			}
 			if !got[cl.title] && cl.ok {
 				t.Fatalf("%q was not said though the offers show it: %+v", cl.title, offers)
+			}
+		}
+		// What a note of a version named says, worked out from the offers alone: the
+		// version first, then the offers the first answer's address named it to.
+		for _, nv := range []struct{ title, word string }{{titleNamedSSL30, "SSL 3.0"}, {titleNamedTLS10, "TLS 1.0"}, {titleNamedTLS11, "TLS 1.1"}} {
+			if !got[nv.title] {
+				continue
+			}
+			var first netip.Addr
+			var listed []string
+			for _, o := range offers {
+				if o.State != enum.OfferDeclinedByVersion || o.Named != nv.word {
+					continue
+				}
+				if len(listed) == 0 {
+					first = o.Addr
+				}
+				if o.Addr == first {
+					listed = append(listed, o.Offer)
+				}
+			}
+			n := noteTitled(t, out, nv.title)
+			if n.Evidence[0] != (Fact{enum.StepTLS, "Version named", nv.word}) {
+				t.Fatalf("%q: the first fact is %+v", nv.title, n.Evidence[0])
+			}
+			if cfg.MaxEvidence >= 2 && n.Evidence[1] != (Fact{enum.StepTLS, "Named to offers", clean(strings.Join(listed, ", "), cfg.MaxFactChars)}) {
+				t.Fatalf("%q: the offers are %+v, want %q (offers %+v)", nv.title, n.Evidence[1], listed, offers)
+			}
+			if first.IsValid() && !slices.Contains(n.Evidence, Fact{enum.StepTLS, "Answered from", clean(first.String(), cfg.MaxFactChars)}) && len(n.Evidence) < cfg.MaxEvidence {
+				t.Fatalf("%q does not say where the answer came from: %+v", nv.title, n.Evidence)
 			}
 		}
 		d12, d13 := byName[settings.TLSOffer12], byName[settings.TLSOffer13]

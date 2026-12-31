@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/comasz/tessera/internal/authz"
@@ -15,8 +16,9 @@ import (
 // TLSProtocolsName is the name of the TLS versions and cipher suites check.
 const TLSProtocolsName = "tls-protocols"
 
-// The words a run keeps for a TLS version, as the transport spells them.
+// The words a run keeps for a version, as the transport spells them.
 const (
+	versionSSL30 = "SSL 3.0"
 	versionTLS10 = "TLS 1.0"
 	versionTLS11 = "TLS 1.1"
 	versionTLS12 = "TLS 1.2"
@@ -227,6 +229,7 @@ func (j *portJudge) from(o enum.OfferResult) []Fact {
 
 func (j *portJudge) judge() {
 	j.legacyVersions()
+	j.namedVersions()
 	j.weakSuites()
 	j.usualDidNotComplete()
 	j.versionsAgainstEachOther()
@@ -242,6 +245,83 @@ func (j *portJudge) legacyVersions() {
 		}
 		j.add(wording(v.offer), j.shown(o, "Version negotiated", "Cipher suite", "Offer")...)
 	}
+}
+
+// namedVersions reports each retired version a server named, in its ServerHello, to
+// an offer it declined: SSL 3.0, TLS 1.0 and TLS 1.1. A version named is what the
+// server said it would use. It is not a handshake at that version, so it is its own
+// observation and is never worded as one. SSL 3.0 is always reported when it was
+// named, since the client cannot complete a handshake at it and the name is the only
+// evidence there can be. TLS 1.0 and TLS 1.1 are reported only when no handshake was
+// completed at that version on this port, through the offer made for it or any other,
+// because one that was is reported by legacyVersions and says more.
+//
+// Each is a claim about the answers one address gave, and says which: it does not set
+// those answers against what other addresses did, so it is not held to the rule of
+// versionsAgainstEachOther. A handshake that another address completed only decides
+// that the claim is said once, by the observation for an accepted version.
+func (j *portJudge) namedVersions() {
+	for _, v := range []struct{ word, offer, key string }{
+		{versionSSL30, "", noteNamedSSL30},
+		{versionTLS10, settings.TLSOffer10, noteNamedTLS10},
+		{versionTLS11, settings.TLSOffer11, noteNamedTLS11},
+	} {
+		drew := j.namedTo(v.word)
+		if len(drew) == 0 || j.completedAt(v.word) {
+			continue
+		}
+		// About the first answer in the order the offers were put. The offers that another
+		// address answered in the same way are not listed under this one.
+		first := drew[0]
+		var offers []string
+		for _, o := range drew {
+			if o.Addr == first.Addr {
+				offers = append(offers, o.Offer)
+			}
+		}
+		facts := []Fact{j.offerFact("Version named", v.word), j.offerFact("Named to offers", strings.Join(offers, ", "))}
+		if v.offer != "" {
+			facts = append(facts, j.offerFact("Offer "+v.offer, j.answerTo(v.offer)))
+		}
+		facts = append(facts, j.from(first)...)
+		j.add(wording(v.key), facts...)
+	}
+}
+
+// completedAt says a handshake was completed at the version on this port, through
+// any offer, whichever address answered it.
+func (j *portJudge) completedAt(word string) bool {
+	return slices.ContainsFunc(j.offers, func(o enum.OfferResult) bool { return o.State == enum.OfferAccepted && o.Version == word })
+}
+
+// namedTo lists the offers, in the order they were put, that the server declined by
+// naming the version. A version is read only from an offer declined by version and
+// only when it is exactly the word asked for, so nothing a record holds besides the
+// words written here is read as a version, and none is repeated.
+func (j *portJudge) namedTo(word string) []enum.OfferResult {
+	var out []enum.OfferResult
+	for _, o := range j.offers {
+		if o.State == enum.OfferDeclinedByVersion && o.Named == word {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// answerTo says in fixed words what became of the offer called name: how it was
+// declined, that it was accepted, that it was put and not answered, or that it was
+// not put at all (the settings did not list it).
+func (j *portJudge) answerTo(name string) string {
+	o, ok := j.named[name]
+	switch {
+	case !ok:
+		return "not put"
+	case declined(o):
+		return answerWords(o)
+	case o.State == enum.OfferAccepted:
+		return "accepted"
+	}
+	return "not answered"
 }
 
 // weakSuites reports each weak family of cipher suites the server chose a suite
@@ -389,6 +469,10 @@ const (
 	noteUsual     = "usual-handshake"
 	noteOnlyOlder = "only-older-versions"
 	noteNo13      = "tls-1.3-not-seen"
+
+	noteNamedSSL30 = "named-ssl-3.0"
+	noteNamedTLS10 = "named-tls-1.0"
+	noteNamedTLS11 = "named-tls-1.1"
 )
 
 // closeWeaker is added to a claim that rests on a decline by closing the connection.
@@ -438,6 +522,21 @@ func wording(key string) protocolNote {
 		return protocolNote{
 			"TLS 1.3 was not seen to be accepted",
 			"The server completed a TLS 1.2 handshake and declined TLS 1.3 when it was offered. TLS 1.2 is still sound when it is configured well, so this is for information: TLS 1.3 removes old features and is the version current clients prefer.",
+		}
+	case noteNamedSSL30:
+		return protocolNote{
+			"The server named SSL 3.0 as the version it would use",
+			"The server answered a hello that offered TLS 1.0 or newer by naming SSL 3.0 in its ServerHello, as a server does whose newest version is SSL 3.0. Tessera does not go on at a version it did not offer, so no handshake was completed at SSL 3.0 and no cipher suite or certificate was seen: this is what the server said it would use, not a connection that was made. RFC 7568 requires that SSL 3.0 not be used, because it is no longer secure (the POODLE attack is one of its known weaknesses).",
+		}
+	case noteNamedTLS10:
+		return protocolNote{
+			"The server named TLS 1.0 as the version it would use",
+			"The server answered a hello that offered newer versions by naming TLS 1.0 in its ServerHello, as a server does whose newest version is TLS 1.0. No handshake at TLS 1.0 was seen to complete on this port, so this is what the server said and not a connection that was made: the evidence says what became of the offer for TLS 1.0 itself. TLS 1.0 was retired by RFC 8996 and current browsers no longer use it.",
+		}
+	case noteNamedTLS11:
+		return protocolNote{
+			"The server named TLS 1.1 as the version it would use",
+			"The server answered a hello that offered newer versions by naming TLS 1.1 in its ServerHello, as a server does whose newest version is TLS 1.1. No handshake at TLS 1.1 was seen to complete on this port, so this is what the server said and not a connection that was made: the evidence says what became of the offer for TLS 1.1 itself. TLS 1.1 was retired by RFC 8996 and current browsers no longer use it.",
 		}
 	}
 	return protocolNote{}

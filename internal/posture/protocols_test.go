@@ -34,6 +34,10 @@ const (
 	titleUsual     = "The usual TLS handshake did not complete, but another offer was accepted"
 	titleOnlyOlder = "No TLS 1.2 or 1.3 handshake was accepted, only older versions"
 	titleNo13      = "TLS 1.3 was not seen to be accepted"
+
+	titleNamedSSL30 = "The server named SSL 3.0 as the version it would use"
+	titleNamedTLS10 = "The server named TLS 1.0 as the version it would use"
+	titleNamedTLS11 = "The server named TLS 1.1 as the version it would use"
 )
 
 func newProtocolCheck(t testing.TB) *TLSProtocols {
