@@ -12,7 +12,7 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Install gitleaks
@@ -27,12 +27,14 @@ jobs:
           grep " ${tarball}$" "${sums}" | sha256sum --check -
           sudo tar -xzf "${tarball}" -C /usr/local/bin gitleaks
           rm -f "${tarball}" "${sums}"
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: stable
+          # The module has no dependencies and so no go.sum to key a cache on.
+          cache: false
       - name: Install golangci-lint
         run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
-      - uses: go-task/setup-task@v1
+      - uses: go-task/setup-task@v2
       - name: Test
         run: task test
       - name: Lint
