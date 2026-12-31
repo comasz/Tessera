@@ -132,24 +132,29 @@ func TestAVersionAServerNamedIsNeverAnAcceptanceAndNeverAWeakness(t *testing.T) 
 			}
 		}
 	}
-	// The fields of an offer that was declined are not read, whatever they hold.
+	// The fields of an offer that was declined are not read, whatever they hold: all
+	// that is said is what the server named.
 	o := prNamed(settings.TLSOffer10, "SSL 3.0")
 	o.Version, o.CipherSuite = "TLS 1.0", suiteRC4RSA
 	out := examineProtocols(t, prRun(prUsual("TLS 1.3"), prWith(prModern(), o)))
-	if len(out.Notes) != 0 {
-		t.Errorf("fields of a decline were read: %q", titlesOf(out))
+	wantTitles(t, out, titleNamedSSL30)
+	for _, f := range out.Notes[0].Evidence {
+		if strings.Contains(f.Value, "TLS 1.0") || strings.Contains(f.Value, "RC4") {
+			t.Errorf("fields of a decline were read: %+v", f)
+		}
 	}
 }
 
-func TestAPortWhereOnlyVersionsWereNamedIsExaminedAndSaysNothing(t *testing.T) {
+func TestAPortWhereOnlySSL30WasNamedIsExaminedAndSaysOnlyWhatWasNamed(t *testing.T) {
 	// A server that speaks only SSL 3.0 names it to every offer. Nothing was accepted
-	// and nothing is claimed here, but the port was reached.
+	// and no handshake is claimed, but the port was reached and the server's word is
+	// reported (see protocols_named_test.go for how).
 	var offers []enum.OfferResult
 	for _, name := range settings.KnownTLSOffers() {
 		offers = append(offers, prNamed(name, "SSL 3.0"))
 	}
 	out := examineProtocols(t, prRun(nil, offers))
-	if len(out.Notes) != 0 || out.Examined != 1 || out.Unreached != 0 {
+	if len(out.Notes) != 1 || out.Notes[0].Title != titleNamedSSL30 || out.Examined != 1 || out.Unreached != 0 {
 		t.Errorf("outcome %+v", out)
 	}
 }
