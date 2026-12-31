@@ -267,13 +267,8 @@ func (j *portJudge) namedVersions() {
 		{versionTLS11, settings.TLSOffer11, noteNamedTLS11},
 	} {
 		drew := j.namedTo(v.word)
-		if len(drew) == 0 {
+		if len(drew) == 0 || j.completedAt(v.word) {
 			continue
-		}
-		if v.offer != "" {
-			if _, taken := j.accepted(v.offer, func(o enum.OfferResult) bool { return o.Version == v.word }); taken {
-				continue
-			}
 		}
 		// About the first answer in the order the offers were put. The offers that another
 		// address answered in the same way are not listed under this one.
@@ -291,6 +286,12 @@ func (j *portJudge) namedVersions() {
 		facts = append(facts, j.from(first)...)
 		j.add(wording(v.key), facts...)
 	}
+}
+
+// completedAt says a handshake was completed at the version on this port, through
+// any offer, whichever address answered it.
+func (j *portJudge) completedAt(word string) bool {
+	return slices.ContainsFunc(j.offers, func(o enum.OfferResult) bool { return o.State == enum.OfferAccepted && o.Version == word })
 }
 
 // namedTo lists the offers, in the order they were put, that the server declined by

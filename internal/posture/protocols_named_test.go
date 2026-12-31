@@ -60,7 +60,7 @@ func TestAServerThatNamedSSL30ToEveryOfferIsSaidToHaveNamedItAndNothingElse(t *t
 
 func TestTheWordsOfWhatASSL30ServerNamedSayItIsWhatTheServerSaidAndNotAHandshake(t *testing.T) {
 	n := noteTitled(t, examineProtocols(t, prRun(nil, prEveryOfferNamed("SSL 3.0"))), titleNamedSSL30)
-	for _, want := range []string{"by naming SSL 3.0", "no handshake was completed at SSL 3.0", "no cipher suite or certificate was seen", "RFC 7568"} {
+	for _, want := range []string{"by naming SSL 3.0", "no handshake was completed at SSL 3.0", "no cipher suite or certificate was seen", "RFC 7568 requires that SSL 3.0 not be used"} {
 		if !strings.Contains(n.Detail, want) {
 			t.Errorf("the detail does not say %q: %q", want, n.Detail)
 		}
@@ -387,5 +387,63 @@ func TestEveryNamedVersionNoteIsKeptByTheRegistryOverAValidRecord(t *testing.T) 
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Errorf("b.example.com: %q, want %q", got, want)
+	}
+}
+
+func TestTheOfferForAVersionIsSaidToHaveBeenAcceptedWhenTheRecordSaysSoAtAnotherVersion(t *testing.T) {
+	// The registry refuses a record in which the offer for TLS 1.0 was accepted at any
+	// other version, so this is only what the check does with one it is handed: the
+	// offer was not declined and not unanswered, and it is not said to have been.
+	offers := namedOldServer("TLS 1.0", settings.TLSOffer10, prAccept(settings.TLSOffer10, "TLS 1.2", suiteGCM))
+	n := noteTitled(t, examineProtocols(t, prRun(nil, offers)), titleNamedTLS10)
+	if !slices.Contains(n.Evidence, Fact{enum.StepTLS, "Offer tls-1.0", "accepted"}) {
+		t.Errorf("evidence %+v", n.Evidence)
+	}
+}
+
+func TestAnOfferThatWasNotAcceptedIsNeverAHandshakeAtTheVersionItHoldsWhateverItHolds(t *testing.T) {
+	// The fields of a decline, a failure or a refusal are not read. An offer in one of
+	// those states that holds the very version the server named does not make the
+	// server's word redundant: only an accepted offer is a handshake.
+	for _, v := range []struct{ word, offer, title, accepted string }{
+		{"TLS 1.0", settings.TLSOffer10, titleNamedTLS10, titleTLS10},
+		{"TLS 1.1", settings.TLSOffer11, titleNamedTLS11, titleTLS11},
+	} {
+		for _, st := range []enum.OfferState{enum.OfferDeclinedByAlert, enum.OfferDeclinedByClose, enum.OfferDeclinedByVersion, enum.OfferNoAnswer, enum.OfferRefused, enum.OfferFailed, enum.OfferNotChecked} {
+			holding := prAlert(v.offer)
+			holding.State, holding.Version, holding.CipherSuite = st, v.word, suiteECDHECBC
+			if st == enum.OfferDeclinedByVersion {
+				holding.Named = "SSL 3.0"
+			}
+			out := examineProtocols(t, prRun(nil, namedOldServer(v.word, v.offer, holding)))
+			if !hasTitle(out, v.title) || hasTitle(out, v.accepted) {
+				t.Errorf("%s, state %q holding a version: %q", v.word, st, titlesOf(out))
+			}
+		}
+	}
+}
+
+func TestWhatIsSaidOfATLS10OrTLS11ServerNamedIsOnlyWhatItSaidAndNeverAHandshake(t *testing.T) {
+	for _, v := range []struct{ word, offer, title string }{
+		{"TLS 1.0", settings.TLSOffer10, titleNamedTLS10},
+		{"TLS 1.1", settings.TLSOffer11, titleNamedTLS11},
+	} {
+		n := noteTitled(t, examineProtocols(t, prRun(nil, namedOldServer(v.word, v.offer, prAlert(v.offer)))), v.title)
+		for _, want := range []string{"by naming " + v.word + " in its ServerHello", "No handshake at " + v.word + " was seen to complete on this port", "not a connection that was made", "RFC 8996"} {
+			if !strings.Contains(n.Detail, want) {
+				t.Errorf("%s: the detail does not say %q: %q", v.word, want, n.Detail)
+			}
+		}
+		for _, bad := range []string{"accepted a", "does not support", "only supports", "cannot", "all addresses", "completed a handshake", "A handshake at"} {
+			if strings.Contains(n.Title+" "+n.Detail, bad) {
+				t.Errorf("%s: the wording says %q: %q %q", v.word, bad, n.Title, n.Detail)
+			}
+		}
+		// The detail names the version it is about and no other.
+		for _, other := range []string{"SSL 3.0", "TLS 1.0", "TLS 1.1"} {
+			if other != v.word && strings.Contains(n.Title+n.Detail, other) {
+				t.Errorf("%s: the wording names %s", v.word, other)
+			}
+		}
 	}
 }
