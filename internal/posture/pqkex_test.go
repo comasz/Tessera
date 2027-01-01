@@ -149,6 +149,9 @@ func TestAServerThatDeclinedTheHybridGroupWithAnAlertIsSaidNotToHaveAcceptedItAn
 func TestWhatTheOfferForTLS13DidIsSetAgainstTheGroupOnlyWhenTheSameAddressAnsweredBoth(t *testing.T) {
 	base := pqWording(pqDeclined).detail
 	other := func(o enum.OfferResult) enum.OfferResult { o.Addr = addr("192.0.2.99"); return o }
+	// from10 puts an offer that was not answered at the address the group offer was
+	// answered from, so that only its state, and not its address, can keep it out.
+	from10 := func(o enum.OfferResult) enum.OfferResult { o.Addr = addr("192.0.2.10"); return o }
 	for name, tc := range map[string]struct {
 		d13      enum.OfferResult
 		fact     string // the fact about the offer for TLS 1.3, or empty for none
@@ -161,10 +164,12 @@ func TestWhatTheOfferForTLS13DidIsSetAgainstTheGroupOnlyWhenTheSameAddressAnswer
 		// Nothing is said of an answer that is not about this server, or is no answer.
 		"from another address": {other(prAccept(settings.TLSOffer13, "TLS 1.3", suite13)), "", ""},
 		"declined, elsewhere":  {other(prAlert(settings.TLSOffer13)), "", ""},
-		"failed":               {prFail(settings.TLSOffer13, enum.OfferFailed), "", ""},
-		"refused":              {prFail(settings.TLSOffer13, enum.OfferRefused), "", ""},
-		"no answer":            {prFail(settings.TLSOffer13, enum.OfferNoAnswer), "", ""},
-		"not checked":          {prFail(settings.TLSOffer13, enum.OfferNotChecked), "", ""},
+		"failed":               {from10(prFail(settings.TLSOffer13, enum.OfferFailed)), "", ""},
+		"refused":              {from10(prFail(settings.TLSOffer13, enum.OfferRefused)), "", ""},
+		"no answer":            {from10(prFail(settings.TLSOffer13, enum.OfferNoAnswer)), "", ""},
+		"not checked":          {from10(prFail(settings.TLSOffer13, enum.OfferNotChecked)), "", ""},
+		// And one that names no address at all is no answer about this server either.
+		"failed, no address": {prFail(settings.TLSOffer13, enum.OfferFailed), "", ""},
 		// An acceptance at another version cannot be the offer's, and is not read.
 		"accepted at TLS 1.2": {prAccept(settings.TLSOffer13, "TLS 1.2", suiteGCM), "", ""},
 		"accepted at nothing": {prAccept(settings.TLSOffer13, "", suite13), "", ""},
@@ -366,6 +371,16 @@ func TestTheWordsOfThePQCheckAreFixedFitTheLimitsAndClaimOnlyWhatWasSeen(t *test
 	// And an acceptance that it is about this group, not about what the server prefers.
 	if a := pqWording(pqAccepted).detail; !strings.Contains(a, "only key exchange group") || !strings.Contains(a, "does not mean it prefers it") || !strings.Contains(a, "Certificates and signatures are judged separately") {
 		t.Errorf("the detail of an acceptance: %q", a)
+	}
+	// What the protection rests on is said with it: the hybrid keeps a recorded
+	// connection safe only while ML-KEM holds, and the words do not promise more.
+	if a := pqWording(pqAccepted).detail; !strings.Contains(a, "as long as ML-KEM-768 holds") {
+		t.Errorf("the detail of an acceptance does not say what the protection rests on: %q", a)
+	}
+	// The two sentences that set the group against TLS 1.3 say how each was offered:
+	// TLS 1.3 was taken with the usual groups, or was declined when offered alone, which the group needs.
+	if !strings.Contains(pqSameServerTookTLS13, "with the usual groups") || !strings.Contains(pqServerDeclinedTLS13, "when that was offered alone, which a post-quantum key exchange needs") {
+		t.Errorf("the sentences do not say how TLS 1.3 was offered: %q, %q", pqSameServerTookTLS13, pqServerDeclinedTLS13)
 	}
 	for _, s := range []string{pqSameServerTookTLS13, pqServerDeclinedTLS13} {
 		if why := textProblem(strings.TrimSpace(s), maxDetail, false); why != "" || !strings.HasPrefix(s, " ") {
