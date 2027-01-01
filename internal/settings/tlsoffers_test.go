@@ -7,7 +7,7 @@ import (
 )
 
 func TestTLSOffersDefaultToEveryKnownOfferInOrder(t *testing.T) {
-	want := []string{"tls-1.0", "tls-1.1", "tls-1.2", "tls-1.3", "suites-rc4", "suites-3des", "suites-rsa-kex"}
+	want := []string{"tls-1.0", "tls-1.1", "tls-1.2", "tls-1.3", "suites-rc4", "suites-3des", "suites-rsa-kex", "group-x25519mlkem768"}
 	if got := KnownTLSOffers(); !slices.Equal(got, want) {
 		t.Fatalf("the names or their order changed: %v", got)
 	}
@@ -73,6 +73,9 @@ func TestOffersThatAreNotKnownOrAreRepeatedAreRefusedByName(t *testing.T) {
 		"empty":                {`[""]`, "is not an offer Tessera knows"},
 		"a line break":         {`["tls-1.0\n"]`, "is not an offer Tessera knows"},
 		"a protocol from past": {`["ssl-3.0"]`, "is not an offer Tessera knows"},
+		"the group, cased":     {`["group-X25519MLKEM768"]`, "is not an offer Tessera knows"},
+		"a group, not offered": {`["group-x25519"]`, "is not an offer Tessera knows"},
+		"the group twice":      {`["group-x25519mlkem768","group-x25519mlkem768"]`, "is listed twice"},
 		"one known, one not":   {`["tls-1.0","null"]`, "is not an offer Tessera knows"},
 		"a name twice":         {`["tls-1.0","tls-1.0"]`, "is listed twice"},
 		"twice, far apart":     {`["tls-1.0","tls-1.2","suites-rc4","tls-1.0"]`, "is listed twice"},

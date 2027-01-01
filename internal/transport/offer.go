@@ -41,6 +41,12 @@ type offerSpec struct {
 	// suites are the TLS 1.0 to 1.2 cipher suites offered. A TLS 1.3 offer has
 	// none, since a TLS 1.3 client has no say in them.
 	suites []uint16
+	// curves are the key exchange groups offered, as the tls package's constants.
+	// It is nil for every offer but the one that asks about a group, and then the
+	// client offers its usual groups. A group offer lists the one group it asks
+	// about, so a completed handshake means the server took that group: the client
+	// holds a key share for it and for nothing else.
+	curves []tls.CurveID
 	// what says in words what is offered. It goes into the audit record, so it is
 	// fixed text and holds nothing from the target.
 	what string
@@ -55,29 +61,34 @@ type offerSpec struct {
 // that are weak, and a server that speaks TLS 1.0 only through one of those would
 // otherwise answer "no" to the version it does accept. The weak families are
 // offered from TLS 1.0 to 1.2 with nothing else, so a server that completes the
-// handshake has accepted one of them.
+// handshake has accepted one of them. The group offer is TLS 1.3 with a single key
+// exchange group, the hybrid of X25519 and ML-KEM-768: the client offers no other
+// group and holds a key share for that one only, so a server that completes the
+// handshake has used it, and one that has no such group has nothing to agree on.
 func offerSpecs() []offerSpec {
 	return []offerSpec{
-		{settings.TLSOffer10, tls.VersionTLS10, tls.VersionTLS10, suitesBeforeTLS13(), "TLS 1.0 alone, with every cipher suite for it"},
-		{settings.TLSOffer11, tls.VersionTLS11, tls.VersionTLS11, suitesBeforeTLS13(), "TLS 1.1 alone, with every cipher suite for it"},
-		{settings.TLSOffer12, tls.VersionTLS12, tls.VersionTLS12, suitesBeforeTLS13(), "TLS 1.2 alone, with every cipher suite for it"},
-		{settings.TLSOffer13, tls.VersionTLS13, tls.VersionTLS13, nil, "TLS 1.3 alone"},
+		{settings.TLSOffer10, tls.VersionTLS10, tls.VersionTLS10, suitesBeforeTLS13(), nil, "TLS 1.0 alone, with every cipher suite for it"},
+		{settings.TLSOffer11, tls.VersionTLS11, tls.VersionTLS11, suitesBeforeTLS13(), nil, "TLS 1.1 alone, with every cipher suite for it"},
+		{settings.TLSOffer12, tls.VersionTLS12, tls.VersionTLS12, suitesBeforeTLS13(), nil, "TLS 1.2 alone, with every cipher suite for it"},
+		{settings.TLSOffer13, tls.VersionTLS13, tls.VersionTLS13, nil, nil, "TLS 1.3 alone"},
 		{settings.TLSOfferRC4, tls.VersionTLS10, tls.VersionTLS12, []uint16{
 			tls.TLS_RSA_WITH_RC4_128_SHA,
 			tls.TLS_ECDHE_RSA_WITH_RC4_128_SHA,
 			tls.TLS_ECDHE_ECDSA_WITH_RC4_128_SHA,
-		}, "TLS 1.0 to 1.2 with only the cipher suites that use RC4"},
+		}, nil, "TLS 1.0 to 1.2 with only the cipher suites that use RC4"},
 		{settings.TLSOffer3DES, tls.VersionTLS10, tls.VersionTLS12, []uint16{
 			tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
 			tls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
-		}, "TLS 1.0 to 1.2 with only the cipher suites that use Triple DES"},
+		}, nil, "TLS 1.0 to 1.2 with only the cipher suites that use Triple DES"},
 		{settings.TLSOfferRSAKex, tls.VersionTLS10, tls.VersionTLS12, []uint16{
 			tls.TLS_RSA_WITH_AES_128_CBC_SHA,
 			tls.TLS_RSA_WITH_AES_256_CBC_SHA,
 			tls.TLS_RSA_WITH_AES_128_CBC_SHA256,
 			tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
 			tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
-		}, "TLS 1.0 to 1.2 with only the cipher suites that use RSA key exchange"},
+		}, nil, "TLS 1.0 to 1.2 with only the cipher suites that use RSA key exchange"},
+		{settings.TLSOfferX25519MLKEM768, tls.VersionTLS13, tls.VersionTLS13, nil, []tls.CurveID{tls.X25519MLKEM768},
+			"TLS 1.3 alone, with X25519MLKEM768 as its only key exchange group"},
 	}
 }
 
@@ -281,12 +292,14 @@ func (p *Prober) Offer(ctx context.Context, host string, port int, offer string)
 		return nil, err
 	}
 	// The same configuration as every handshake (the server name is the host, and
-	// the one place that skips verification), with the offer's suites added.
+	// the one place that skips verification), with the offer's suites and key
+	// exchange groups added.
 	cfg, name, err := p.tlsConfig(host, HandshakeOptions{MinVersion: spec.min, MaxVersion: spec.max})
 	if err != nil {
 		return nil, err
 	}
 	cfg.CipherSuites = spec.suites
+	cfg.CurvePreferences = spec.curves
 	detail := fmt.Sprintf("TLS offer %s on port %d: %s", spec.name, port, spec.what)
 	var out *OfferResult
 	err = p.probe(ctx, host, port, actionOffer, detail,

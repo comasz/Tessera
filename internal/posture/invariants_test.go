@@ -115,9 +115,10 @@ func TestOfTheRunOnlyItsTypesAndStatesAreUsedAndNothingThatAsksOrStores(t *testi
 }
 
 func TestOfTheSettingsOnlyThePostureLimitsTheCheckThresholdsAndTheCeilingsAreRead(t *testing.T) {
-	// The seven TLSOffer names are constants: the check finds an offer by the name the
-	// settings give it, and never builds one.
-	want := "CheckSettings,EnumCeilings,MaxCertWarnDays,PostureSettings,TLSOffer10,TLSOffer11,TLSOffer12,TLSOffer13,TLSOffer3DES,TLSOfferRC4,TLSOfferRSAKex"
+	// The eight TLSOffer names are constants: the checks find an offer by the name the
+	// settings give it, and never build one. The last, the offer of the hybrid group,
+	// is the one the post-quantum key exchange check reads.
+	want := "CheckSettings,EnumCeilings,MaxCertWarnDays,PostureSettings,TLSOffer10,TLSOffer11,TLSOffer12,TLSOffer13,TLSOffer3DES,TLSOfferRC4,TLSOfferRSAKex,TLSOfferX25519MLKEM768"
 	if got := used(t, "settings"); got != want {
 		t.Errorf("uses settings.{%s}, want settings.{%s}", got, want)
 	}

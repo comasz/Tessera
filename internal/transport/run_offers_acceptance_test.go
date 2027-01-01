@@ -123,6 +123,8 @@ func TestARunPutsTheOffersOverTheRealLayerAndKeepsTheRecord(t *testing.T) {
 		settings.TLSOffer10: enum.OfferDeclinedByAlert, settings.TLSOffer11: enum.OfferDeclinedByAlert,
 		settings.TLSOffer12: enum.OfferAccepted, settings.TLSOffer13: enum.OfferAccepted,
 		settings.TLSOfferRC4: enum.OfferDeclinedByAlert, settings.TLSOffer3DES: enum.OfferDeclinedByAlert,
+		// It has the hybrid group, as a server from the tls package does by default.
+		settings.TLSOfferX25519MLKEM768: enum.OfferAccepted,
 	} {
 		if o := offerState(t, www, offer); o.State != want {
 			t.Errorf("www %s = %+v, want %s", offer, o, want)
@@ -157,12 +159,12 @@ func TestARunPutsTheOffersOverTheRealLayerAndKeepsTheRecord(t *testing.T) {
 		}
 	}
 
-	// One record for each offer put (7 + 7 + 1), set beside the asks at the door.
-	if l := run.TLS.Audit.Lines; len(l) != 1 || l[0] != (enum.AuditLine{Action: "tls-offer", Asked: 15, Recorded: 15}) || run.TLS.Audit.Rechecks != 0 || res.Offers != 15 {
+	// One record for each offer put (8 + 8 + 1), set beside the asks at the door.
+	if l := run.TLS.Audit.Lines; len(l) != 1 || l[0] != (enum.AuditLine{Action: "tls-offer", Asked: 17, Recorded: 17}) || run.TLS.Audit.Rechecks != 0 || res.Offers != 17 {
 		t.Errorf("audit = %+v, offers %d", run.TLS.Audit, res.Offers)
 	}
-	if got := byAction(f.Records())["tls-offer/allowed"]; got != 15 {
-		t.Errorf("the log holds %d tls-offer records, want 15", got)
+	if got := byAction(f.Records())["tls-offer/allowed"]; got != 17 {
+		t.Errorf("the log holds %d tls-offer records, want 17", got)
 	}
 	if n := f.Audit().RunTally("w-1", "run-1").Total(); n != run.Records || run.Unattributed != 0 {
 		t.Errorf("the log tallies %d records for the run, the run says %d (%d unattributed)", n, run.Records, run.Unattributed)
@@ -247,7 +249,7 @@ func TestAWarrantRevokedWhileTheOffersArePutStopsTheStepAndKeepsWhatItFound(t *t
 	for i, o := range legacy.Offers {
 		got[i] = o.State
 	}
-	want := []enum.OfferState{enum.OfferAccepted, enum.OfferAccepted, enum.OfferRefused, enum.OfferNotChecked, enum.OfferNotChecked, enum.OfferNotChecked, enum.OfferNotChecked}
+	want := []enum.OfferState{enum.OfferAccepted, enum.OfferAccepted, enum.OfferRefused, enum.OfferNotChecked, enum.OfferNotChecked, enum.OfferNotChecked, enum.OfferNotChecked, enum.OfferNotChecked}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("legacy offers = %v, want %v", got, want)
 	}

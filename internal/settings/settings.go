@@ -225,13 +225,18 @@ const (
 	// TLSOfferRSAKex offers only the suites whose key exchange is a secret
 	// encrypted to the server's RSA key, which keep no forward secrecy.
 	TLSOfferRSAKex = "suites-rsa-kex"
+	// TLSOfferX25519MLKEM768 offers TLS 1.3 with one key exchange group and no
+	// other: the hybrid of X25519 and ML-KEM-768, which keeps a connection's key
+	// safe from an attacker who records it now and has a quantum computer later.
+	// A server that completes the handshake has used that group.
+	TLSOfferX25519MLKEM768 = "group-x25519mlkem768"
 )
 
 // KnownTLSOffers lists the offer names tcp.tls_offers accepts, in the order
 // they are asked: the protocol versions from the oldest, then the weak suite
-// families. The list is a copy.
+// families, then the key exchange group. The list is a copy.
 func KnownTLSOffers() []string {
-	return []string{TLSOffer10, TLSOffer11, TLSOffer12, TLSOffer13, TLSOfferRC4, TLSOffer3DES, TLSOfferRSAKex}
+	return []string{TLSOffer10, TLSOffer11, TLSOffer12, TLSOffer13, TLSOfferRC4, TLSOffer3DES, TLSOfferRSAKex, TLSOfferX25519MLKEM768}
 }
 
 // EnumSettings bound an enumeration run. A run asks about names a warrant covers,
