@@ -43,11 +43,11 @@ func TestAServerThatNamedSSL30AndOneThatNamedTLS10WithNoOfferForItAreSaidToHaveN
 		t.Fatalf("run %s (%s), tls %+v, problems %v", run.State, run.Why, run.TLS.StepInfo, run.AuditProblems())
 	}
 
-	// What each server did to each of the six offers that were put.
+	// What each server did to each of the seven offers that were put.
 	ssl3 := offersOf(t, run.TLS.Result, "ssl3.example.com", 443)
 	old := offersOf(t, run.TLS.Result, "old.example.com", 443)
-	if len(ssl3.Offers) != 6 || len(old.Offers) != 6 {
-		t.Fatalf("%d and %d offers, want 6 each", len(ssl3.Offers), len(old.Offers))
+	if len(ssl3.Offers) != 7 || len(old.Offers) != 7 {
+		t.Fatalf("%d and %d offers, want 7 each", len(ssl3.Offers), len(old.Offers))
 	}
 	for _, o := range ssl3.Offers {
 		if o.State != enum.OfferDeclinedByVersion || o.Named != "SSL 3.0" || o.Version != "" || o.CipherSuite != "" {
@@ -56,7 +56,7 @@ func TestAServerThatNamedSSL30AndOneThatNamedTLS10WithNoOfferForItAreSaidToHaveN
 	}
 	for _, o := range old.Offers {
 		switch o.Offer {
-		case settings.TLSOffer11, settings.TLSOffer12, settings.TLSOffer13:
+		case settings.TLSOffer11, settings.TLSOffer12, settings.TLSOffer13, settings.TLSOfferX25519MLKEM768:
 			if o.State != enum.OfferDeclinedByVersion || o.Named != "TLS 1.0" {
 				t.Errorf("old %s: %s named %q (%q)", o.Offer, o.State, o.Named, o.Why)
 			}
@@ -67,8 +67,8 @@ func TestAServerThatNamedSSL30AndOneThatNamedTLS10WithNoOfferForItAreSaidToHaveN
 			}
 		}
 	}
-	if got := tally(t, f.Records())["tls-offer/allowed"]; got != 12 || run.TLS.Result.Offers != 12 {
-		t.Errorf("%d offers recorded and %d counted, want 12 of each", got, run.TLS.Result.Offers)
+	if got := tally(t, f.Records())["tls-offer/allowed"]; got != 14 || run.TLS.Result.Offers != 14 {
+		t.Errorf("%d offers recorded and %d counted, want 14 of each", got, run.TLS.Result.Offers)
 	}
 	// Nothing was sent after any hello: the client ends a handshake it will not go on
 	// with by one alert, and sends no application data.
@@ -109,12 +109,12 @@ func TestAServerThatNamedSSL30AndOneThatNamedTLS10WithNoOfferForItAreSaidToHaveN
 		case "ssl3.example.com":
 			want = []posture.Fact{
 				{Step: enum.StepTLS, Label: "Version named", Value: "SSL 3.0"},
-				{Step: enum.StepTLS, Label: "Named to offers", Value: "tls-1.1, tls-1.2, tls-1.3, suites-rc4, suites-3des, suites-rsa-kex"},
+				{Step: enum.StepTLS, Label: "Named to offers", Value: "tls-1.1, tls-1.2, tls-1.3, suites-rc4, suites-3des, suites-rsa-kex, group-x25519mlkem768"},
 			}
 		case "old.example.com":
 			want = []posture.Fact{
 				{Step: enum.StepTLS, Label: "Version named", Value: "TLS 1.0"},
-				{Step: enum.StepTLS, Label: "Named to offers", Value: "tls-1.1, tls-1.2, tls-1.3"},
+				{Step: enum.StepTLS, Label: "Named to offers", Value: "tls-1.1, tls-1.2, tls-1.3, group-x25519mlkem768"},
 				{Step: enum.StepTLS, Label: "Offer tls-1.0", Value: "not put"},
 			}
 		}

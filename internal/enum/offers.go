@@ -164,8 +164,9 @@ func (r OffersResult) Count(s OfferState) int {
 }
 
 // versionsOf lists the version words an accepted offer may report, by offer: a
-// version offer is accepted at that version, and a family of weak suites at any
-// of the three versions it is offered at. They are words and not the tls
+// version offer is accepted at that version, a family of weak suites at any of the
+// three versions it is offered at, and the offer of a key exchange group at TLS 1.3,
+// the only version that has the group. They are words and not the tls
 // package's constants, so that the record is checked by what it says and not by
 // what a library calls things.
 var versionsOf = map[string][]string{
@@ -176,6 +177,8 @@ var versionsOf = map[string][]string{
 	settings.TLSOfferRC4:    {"TLS 1.0", "TLS 1.1", "TLS 1.2"},
 	settings.TLSOffer3DES:   {"TLS 1.0", "TLS 1.1", "TLS 1.2"},
 	settings.TLSOfferRSAKex: {"TLS 1.0", "TLS 1.1", "TLS 1.2"},
+
+	settings.TLSOfferX25519MLKEM768: {"TLS 1.3"},
 }
 
 // versionRanks lists the versions a server can name, from the oldest, in words. An
@@ -206,7 +209,8 @@ func showsTLS(s OfferState) bool {
 }
 
 // tls13Suites are the only cipher suites TLS 1.3 has. They are the ones an
-// accepted TLS 1.3 offer reports, and the ones no earlier version reports.
+// accepted TLS 1.3 offer reports (the offer of a key exchange group too, since it
+// is TLS 1.3), and the ones no earlier version reports.
 var tls13Suites = []string{"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"}
 
 // suiteFits says whether a cipher suite, by its standard name, is one a server
@@ -216,7 +220,7 @@ var tls13Suites = []string{"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "
 // not one of TLS 1.3's.
 func suiteFits(offer, suite string) bool {
 	switch offer {
-	case settings.TLSOffer13:
+	case settings.TLSOffer13, settings.TLSOfferX25519MLKEM768:
 		return slices.Contains(tls13Suites, suite)
 	case settings.TLSOfferRC4:
 		return strings.HasPrefix(suite, "TLS_") && strings.Contains(suite, "_RC4_")

@@ -67,6 +67,8 @@ var lowestOffered = map[string]uint16{
 	settings.TLSOfferRC4:    0x0301,
 	settings.TLSOffer3DES:   0x0301,
 	settings.TLSOfferRSAKex: 0x0301,
+
+	settings.TLSOfferX25519MLKEM768: 0x0304,
 }
 
 func TestAServerThatNamesAVersionBelowTheOfferHasDeclinedIt(t *testing.T) {
@@ -273,7 +275,7 @@ func helloOf(t *testing.T, spec offerSpec) []byte {
 	defer func() { _ = server.Close() }()
 	go func() {
 		defer func() { _ = client.Close() }()
-		cfg := &tls.Config{MinVersion: spec.min, MaxVersion: spec.max, CipherSuites: spec.suites, InsecureSkipVerify: true} //nolint:gosec // a hello is all that is read from this
+		cfg := &tls.Config{MinVersion: spec.min, MaxVersion: spec.max, CipherSuites: spec.suites, CurvePreferences: spec.curves, InsecureSkipVerify: true} //nolint:gosec // a hello is all that is read from this
 		_ = tls.Client(client, cfg).HandshakeContext(t.Context())
 	}()
 	_ = server.SetDeadline(time.Now().Add(5 * time.Second))

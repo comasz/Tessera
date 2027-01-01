@@ -205,6 +205,38 @@ func TestAnAnswerNoOfferCouldHaveGivenIsAFailureThatEndsNothing(t *testing.T) {
 	}
 }
 
+func TestAnAcceptedGroupOfferThatReportsWhatTheOfferCannotGiveIsAFailure(t *testing.T) {
+	// The group offer is TLS 1.3 with one key exchange group. An answer that says
+	// the handshake was at an older version, or with a suite of an older version, is
+	// not an answer to that offer and is not read as the server having taken the group.
+	for name, c := range map[string]struct {
+		version, suite uint16
+		want           OfferState
+	}{
+		"TLS 1.3 and a suite of TLS 1.3": {tls.VersionTLS13, tls.TLS_AES_256_GCM_SHA384, OfferAccepted},
+		"TLS 1.2":                        {tls.VersionTLS12, tls.TLS_AES_128_GCM_SHA256, OfferFailed},
+		"TLS 1.2 and a suite of its own": {tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, OfferFailed},
+		"TLS 1.3 and a suite of TLS 1.2": {tls.VersionTLS13, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, OfferFailed},
+		"no version":                     {0, tls.TLS_AES_128_GCM_SHA256, OfferFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := &fakeProber{offer: func(_ context.Context, _ string, port int, offer string) (*transport.OfferResult, error) {
+				r := reply(offer, port, transport.AnswerAccepted)
+				r.Version, r.CipherSuite = c.version, c.suite
+				return r, nil
+			}}
+			res := putOffers(t, p, tlsHosts([]int{443}, "a.example.com"), offerCfg(settings.TLSOfferX25519MLKEM768))
+			o := res.Hosts[0].Ports[0].Offers[0]
+			if o.State != c.want {
+				t.Fatalf("%+v, want %s", o, c.want)
+			}
+			if c.want == OfferFailed && (o.Version != "" || o.CipherSuite != "" || o.Addr.IsValid() || o.Why == "") {
+				t.Errorf("%+v: a failure holds no version, suite or address, and says why", o)
+			}
+		})
+	}
+}
+
 func TestWhatAnAcceptedOfferCanReportIsFixedForEachOffer(t *testing.T) {
 	// The versions a server can have chosen, offer by offer. A weak family is offered
 	// at the three versions before TLS 1.3, which has none of those suites.
@@ -217,6 +249,8 @@ func TestWhatAnAcceptedOfferCanReportIsFixedForEachOffer(t *testing.T) {
 		settings.TLSOfferRC4:    old,
 		settings.TLSOffer3DES:   old,
 		settings.TLSOfferRSAKex: old,
+
+		settings.TLSOfferX25519MLKEM768: {"TLS 1.3"},
 	}
 	if len(versionsOf) != len(want) || len(want) != len(settings.KnownTLSOffers()) {
 		t.Fatalf("the table holds %d offers, the settings know %d", len(versionsOf), len(settings.KnownTLSOffers()))
@@ -250,6 +284,9 @@ func TestWhatAnAcceptedOfferCanReportIsFixedForEachOffer(t *testing.T) {
 		{settings.TLSOffer12, cbc, true}, {settings.TLSOffer12, t13c, false}, {settings.TLSOffer12, "AES", false},
 		{settings.TLSOffer13, t13, true}, {settings.TLSOffer13, t13b, true}, {settings.TLSOffer13, t13c, true},
 		{settings.TLSOffer13, cbc, false}, {settings.TLSOffer13, rc4, false}, {settings.TLSOffer13, "TLS_AES_128_GCM_SHA384", false}, {settings.TLSOffer13, "", false},
+		{settings.TLSOfferX25519MLKEM768, t13, true}, {settings.TLSOfferX25519MLKEM768, t13b, true}, {settings.TLSOfferX25519MLKEM768, t13c, true},
+		{settings.TLSOfferX25519MLKEM768, cbc, false}, {settings.TLSOfferX25519MLKEM768, rc4, false}, {settings.TLSOfferX25519MLKEM768, rsa, false},
+		{settings.TLSOfferX25519MLKEM768, "TLS_AES_128_GCM_SHA384", false}, {settings.TLSOfferX25519MLKEM768, "", false},
 		{settings.TLSOfferRC4, rc4, true}, {settings.TLSOfferRC4, "TLS_RSA_WITH_RC4_128_SHA", true}, {settings.TLSOfferRC4, des, false},
 		{settings.TLSOfferRC4, cbc, false}, {settings.TLSOfferRC4, t13, false}, {settings.TLSOfferRC4, "ECDHE_RSA_WITH_RC4_128_SHA", false},
 		{settings.TLSOfferRC4, "TLS_ECDHE_RSA_WITH_XRC4_128_SHA", false},
@@ -293,6 +330,11 @@ func TestASuiteIsOfAFamilyOnlyForTheThreeWeakFamilyOffersAndByItsName(t *testing
 		}
 		if strings.Join(got, ",") != c.in {
 			t.Errorf("%q is in families %q, want %q", c.suite, strings.Join(got, ","), c.in)
+		}
+		// The offer of a key exchange group is no family of weak suites: it says nothing
+		// about a suite, whichever one the server chose.
+		if SuiteInFamily(settings.TLSOfferX25519MLKEM768, c.suite) {
+			t.Errorf("%q is taken for a weak family by the group offer", c.suite)
 		}
 		// The answer is the one the record is held to.
 		for _, f := range families {
@@ -392,6 +434,7 @@ func TestADeclineByVersionIsItsOwnStateAndKeepsTheVersionTheServerNamedAndNothin
 			want := map[string]string{
 				settings.TLSOffer10: "SSL 3.0", settings.TLSOffer11: "TLS 1.0", settings.TLSOffer12: "TLS 1.1", settings.TLSOffer13: "TLS 1.2",
 				settings.TLSOfferRC4: "SSL 3.0", settings.TLSOffer3DES: "SSL 3.0", settings.TLSOfferRSAKex: "SSL 3.0",
+				settings.TLSOfferX25519MLKEM768: "TLS 1.2",
 			}
 			if len(pr.Offers) != len(settings.KnownTLSOffers()) {
 				t.Fatalf("%d offers", len(pr.Offers))
@@ -440,6 +483,9 @@ func TestAVersionAnOfferCouldNotHaveBeenDeclinedWithIsAFailureAndNotADecline(t *
 		{settings.TLSOffer13, 0x0302, true},
 		{settings.TLSOffer13, 0x0303, true},
 		{settings.TLSOffer13, 0x0304, false},
+		{settings.TLSOfferX25519MLKEM768, 0x0300, true},
+		{settings.TLSOfferX25519MLKEM768, 0x0303, true},
+		{settings.TLSOfferX25519MLKEM768, 0x0304, false},
 		{settings.TLSOfferRC4, 0x0300, true},
 		{settings.TLSOfferRC4, 0x0301, false},
 		{settings.TLSOffer3DES, 0x0300, true},
@@ -473,15 +519,16 @@ func TestWhichVersionsAServerCanHaveNamedWhenItDeclinedAnOffer(t *testing.T) {
 	// it is below the lowest the offer held.
 	words := []string{"SSL 3.0", "TLS 1.0", "TLS 1.1", "TLS 1.2", "TLS 1.3", "", "TLS 1.9", "SSL 2.0", "tls 1.0", "TLS 1.0 ", "TLS 1.0\n"}
 	want := map[string][]string{
-		settings.TLSOffer10:     {"SSL 3.0"},
-		settings.TLSOffer11:     {"SSL 3.0", "TLS 1.0"},
-		settings.TLSOffer12:     {"SSL 3.0", "TLS 1.0", "TLS 1.1"},
-		settings.TLSOffer13:     {"SSL 3.0", "TLS 1.0", "TLS 1.1", "TLS 1.2"},
-		settings.TLSOfferRC4:    {"SSL 3.0"},
-		settings.TLSOffer3DES:   {"SSL 3.0"},
-		settings.TLSOfferRSAKex: {"SSL 3.0"},
-		"tls-0.9":               nil,
-		"":                      nil,
+		settings.TLSOffer10:             {"SSL 3.0"},
+		settings.TLSOffer11:             {"SSL 3.0", "TLS 1.0"},
+		settings.TLSOffer12:             {"SSL 3.0", "TLS 1.0", "TLS 1.1"},
+		settings.TLSOffer13:             {"SSL 3.0", "TLS 1.0", "TLS 1.1", "TLS 1.2"},
+		settings.TLSOfferRC4:            {"SSL 3.0"},
+		settings.TLSOffer3DES:           {"SSL 3.0"},
+		settings.TLSOfferRSAKex:         {"SSL 3.0"},
+		"tls-0.9":                       nil,
+		settings.TLSOfferX25519MLKEM768: {"SSL 3.0", "TLS 1.0", "TLS 1.1", "TLS 1.2"},
+		"":                              nil,
 	}
 	for _, offer := range settings.KnownTLSOffers() {
 		if _, ok := want[offer]; !ok {
@@ -1146,8 +1193,9 @@ func TestTheWorstCaseOfAnOffersRunIsBoundedByTheLimits(t *testing.T) {
 	cfg := offerCfg()
 	cfg.MaxHosts, cfg.Concurrency = 10, 3
 	res := putOffers(t, p, tlsHosts([]int{443, 465, 993}, names...), cfg)
-	// 10 names x 3 ports x 7 offers, and not one more.
-	if res.Offers != 210 || len(p.all()) != 210 || p.peakOpen() > 3 || res.Cut != 20 {
+	// 10 names x 3 ports x every offer there is, and not one more.
+	want := 10 * 3 * len(settings.KnownTLSOffers())
+	if want != 240 || res.Offers != want || len(p.all()) != want || p.peakOpen() > 3 || res.Cut != 20 {
 		t.Errorf("offers %d calls %d peak %d cut %d", res.Offers, len(p.all()), p.peakOpen(), res.Cut)
 	}
 	for _, c := range p.all() {

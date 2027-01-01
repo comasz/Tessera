@@ -51,10 +51,12 @@ func TestAServerThatAnswersByNamingItsVersionIsSeenToDeclineAndTheCheckSaysSo(t 
 		"old.example.com": {
 			{enum.OfferAccepted, "TLS 1.0"}, {enum.OfferDeclinedByVersion, "TLS 1.0"}, {enum.OfferDeclinedByVersion, "TLS 1.0"}, {enum.OfferDeclinedByVersion, "TLS 1.0"},
 			{enum.OfferDeclinedByAlert, ""}, {enum.OfferDeclinedByAlert, ""}, {enum.OfferDeclinedByAlert, ""},
+			{enum.OfferDeclinedByVersion, "TLS 1.0"},
 		},
 		"current.example.com": {
 			{enum.OfferDeclinedByAlert, ""}, {enum.OfferDeclinedByAlert, ""}, {enum.OfferAccepted, "TLS 1.2"}, {enum.OfferDeclinedByVersion, "TLS 1.2"},
 			{enum.OfferDeclinedByAlert, ""}, {enum.OfferDeclinedByAlert, ""}, {enum.OfferDeclinedByAlert, ""},
+			{enum.OfferDeclinedByVersion, "TLS 1.2"},
 		},
 	}
 	for name, answers := range want {
@@ -78,8 +80,8 @@ func TestAServerThatAnswersByNamingItsVersionIsSeenToDeclineAndTheCheckSaysSo(t 
 	if offersOf(t, run.TLS.Result, "old.example.com", 443).TLSSeen || !offersOf(t, run.TLS.Result, "current.example.com", 443).TLSSeen {
 		t.Error("the usual handshake completed on the old server, or did not on the current one")
 	}
-	if got := tally(t, f.Records())["tls-offer/allowed"]; got != 14 || run.TLS.Result.Offers != 14 {
-		t.Errorf("%d offers recorded and %d counted, want 14 of each", got, run.TLS.Result.Offers)
+	if got := tally(t, f.Records())["tls-offer/allowed"]; got != 16 || run.TLS.Result.Offers != 16 {
+		t.Errorf("%d offers recorded and %d counted, want 16 of each", got, run.TLS.Result.Offers)
 	}
 	// Nothing was sent after any handshake: an offer asks and sends nothing more.
 	for _, addr := range []string{"192.0.2.16:443", "192.0.2.17:443"} {

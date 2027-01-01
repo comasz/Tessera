@@ -916,6 +916,17 @@ func TestAnAcceptedOfferMayOnlyReportWhatItsOfferHolds(t *testing.T) {
 		{settings.TLSOfferRSAKex, "TLS 1.2", gcm, false},
 		{settings.TLSOfferRSAKex, "TLS 1.2", rc4rsa, true},
 		{settings.TLSOfferRSAKex, "TLS 1.3", rsaGCM, false},
+		// The offer of a key exchange group is TLS 1.3 and nothing else.
+		{settings.TLSOfferX25519MLKEM768, "TLS 1.3", aes13, true},
+		{settings.TLSOfferX25519MLKEM768, "TLS 1.3", "TLS_AES_256_GCM_SHA384", true},
+		{settings.TLSOfferX25519MLKEM768, "TLS 1.3", chacha, true},
+		{settings.TLSOfferX25519MLKEM768, "TLS 1.2", aes13, false},
+		{settings.TLSOfferX25519MLKEM768, "TLS 1.2", gcm, false},
+		{settings.TLSOfferX25519MLKEM768, "TLS 1.3", gcm, false},
+		{settings.TLSOfferX25519MLKEM768, "TLS 1.3", rc4, false},
+		{settings.TLSOfferX25519MLKEM768, "TLS 1.0", cbc, false},
+		{settings.TLSOfferX25519MLKEM768, "", aes13, false},
+		{settings.TLSOfferX25519MLKEM768, "TLS 1.3", "", false},
 	} {
 		v := &recordCheck{c: settings.EnumCeilings()}
 		v.offerResult("offer", OfferResult{Offer: tc.offer, State: OfferAccepted, Addr: docAddr, Version: tc.version, CipherSuite: tc.suite})

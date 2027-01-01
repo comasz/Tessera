@@ -115,9 +115,9 @@ A handshake reads the certificate whatever it is, including one that has expired
 
 ## TLS offers
 
-Which old protocol versions and weak cipher suites a server still accepts cannot be read from the one handshake a service read makes, because that handshake offers what a normal client offers and the server picks the best of it. Finding out means asking a different question of the server: *if this is all I offer, do you complete a handshake?* That is a door of its own, `Prober.Offer`, and it is the only way a scanner gets a handshake that offers anything but the normal list.
+Which old protocol versions and weak cipher suites a server still accepts cannot be read from the one handshake a service read makes, because that handshake offers what a normal client offers and the server picks the best of it. Finding out means asking a different question of the server: *if this is all I offer, do you complete a handshake?* That is a door of its own, `Prober.Offer`, and it is the only way a scanner gets a handshake that offers anything but the normal list. The same question serves a key exchange: a server that completes a handshake when the only group offered is the post-quantum hybrid has used it.
 
-**What the caller chooses.** A host, a port and the *name* of an offer, and nothing else. An offer is a fixed question the transport owns. What it holds (the protocol versions, the cipher suites) is written in the transport from the constants of Go's `crypto/tls` package, and there is no way to give a version range, a list of suites or a byte of the hello. The names are these, in the order they are asked.
+**What the caller chooses.** A host, a port and the *name* of an offer, and nothing else. An offer is a fixed question the transport owns. What it holds (the protocol versions, the cipher suites, the key exchange group) is written in the transport from the constants of Go's `crypto/tls` package, and there is no way to give a version range, a list of suites, a group or a byte of the hello. The names are these, in the order they are asked.
 
 | Offer | What the client offers |
 | --- | --- |
@@ -126,16 +126,17 @@ Which old protocol versions and weak cipher suites a server still accepts cannot
 | `suites-rc4` | TLS 1.0 to 1.2, and only the suites that encrypt with RC4. |
 | `suites-3des` | TLS 1.0 to 1.2, and only the suites that encrypt with Triple DES. |
 | `suites-rsa-kex` | TLS 1.0 to 1.2, and only the suites whose key exchange is a secret encrypted to the server's RSA key, which keep no forward secrecy. |
+| `group-x25519mlkem768` | TLS 1.3 alone, and one key exchange group only: X25519MLKEM768, the hybrid of X25519 and ML-KEM-768 (FIPS 203). |
 
 A protocol version is offered with every suite, not with the default list, on purpose: the default leaves the weak suites out, so a server that speaks TLS 1.0 only through RC4 would answer "no" to the very version it accepts. The negotiated version and suite come back with an accepted offer, so a server that accepts TLS 1.0 can also be seen to have chosen RC4. A test holds each weak offer to Go's own list of suites with known problems, so a suite added to that list shows up as a failing test and not as a gap.
 
-**The settings choose which names may be asked.** `tcp.tls_offers` lists them (default: all seven, in the order above; an empty list turns offers off; a name may be listed once; a name Tessera does not know is refused when the settings are loaded). A name that is not on the list is refused at the door before anything is attempted, so it is not recorded and nothing is sent. Each offer is one handshake, so the list is also the most handshakes a scanner can spend on one port. The layer keeps its own copy of the list, so changing the settings value afterwards does not switch an offer on.
+**The settings choose which names may be asked.** `tcp.tls_offers` lists them (default: all eight, in the order above; an empty list turns offers off; a name may be listed once; a name Tessera does not know is refused when the settings are loaded). A name that is not on the list is refused at the door before anything is attempted, so it is not recorded and nothing is sent. Each offer is one handshake, so the list is also the most handshakes a scanner can spend on one port. The layer keeps its own copy of the list, so changing the settings value afterwards does not switch an offer on.
 
 **The same rules as every probe.** The host has to be a plain name or an address in its usual form, and the port one of `checks.ports` or `checks.exposed_ports`; anything else fails before a decision. The offer takes a slot under the rate limits, then the engine decides it and writes the record, then the name is looked up and the answer checked, and only then is the connection made. The tier is the check's own and must be at least active-safe. The server name sent is the host when it is a name, and none when it is an address. The check of the address is the one every door uses, so a name that points somewhere the warrant does not permit is refused with a `dns-recheck` record and nothing is dialled.
 
 **One record per offer.** The record's action is `tls-offer` (not `tls-handshake`, so that the log tells an offer from the handshake that reads a certificate), and its detail names the offer, the port and, in fixed words, what was offered. It holds nothing from the target. An offer that the server declines is recorded exactly as one it accepts, since the connection was made either way.
 
-**Nothing is sent after the handshake.** A completed handshake is closed and nothing is written over it, and a handshake the client will not go on with (a server that named a version it did not offer) ends the way TLS ends one, with the one alert that says so and nothing else. Each offer is a fresh connection with a fresh configuration: no session is kept, so a server cannot answer an offer by resuming an earlier one. A test reads the source to keep it that way: the suites are assigned in one place and only from the offer, no session cache, key log, client certificate or other state is set on a probe's TLS configuration, and the options of the general handshake still carry only a server name and a version range.
+**Nothing is sent after the handshake.** A completed handshake is closed and nothing is written over it, and a handshake the client will not go on with (a server that named a version it did not offer) ends the way TLS ends one, with the one alert that says so and nothing else. Each offer is a fresh connection with a fresh configuration: no session is kept, so a server cannot answer an offer by resuming an earlier one. A test reads the source to keep it that way: the suites are assigned in one place and only from the offer, no session cache, key log, client certificate or other state is set on a probe's TLS configuration, the key exchange groups are set in one place and only from the offer, and the options of the general handshake still carry only a server name and a version range.
 
 **What comes back.** An answer says the server *accepted* (with the version and suite it negotiated, as the `tls` package names them), or *declined*, and how:
 
@@ -145,7 +146,15 @@ A protocol version is offered with every suite, not with the default list, on pu
 
 Any other alert (an internal error, an unknown name, a message out of order) says nothing about the offer and is an error, as are a timeout, a server that is not TLS, a connection that could not be made, and a context that ended. An error is never to be read as a decline. A decline is also not proof that the server never accepts the offer: it is only known not to have accepted it from this client at this time, and a check that reports on it must say so. The limits are those of the client: a server that accepts an old version only through a suite Go does not implement (export suites, anonymous suites, DH key exchange) is reported as declining.
 
-TLS 1.3 offers carry the key shares of an ordinary TLS 1.3 client. Whether a server supports post-quantum key exchange is a different question with its own door, which is not part of this one.
+The offers for a version and for a family of suites leave the key exchange groups as the client has them: an offer of TLS 1.3 carries the key shares of an ordinary TLS 1.3 client.
+
+**The group offer.** `group-x25519mlkem768` asks whether a server takes the hybrid key exchange X25519MLKEM768, which combines a classical X25519 exchange with the ML-KEM-768 key encapsulation (FIPS 203), so that an attacker who records a connection now and has a quantum computer later cannot work out its key from the exchange alone. It offers TLS 1.3 and lists that one group, and the client's key share is for that group and for no other. Three things follow, and a test holds each to the bytes the client puts on the wire.
+
+- *Completing the handshake proves the group.* The client accepts a server's key share only if it is for a group it sent a key share for, and it sent one. So a server that completed the handshake used the hybrid, and the result does not need to read the group the server chose. (The `tls` package reports the negotiated group only from Go 1.25 on, and the module builds with 1.24; the offer does not depend on it.)
+- *A decline says the server did not take this group when it was offered alone.* A server with no hybrid group answers with a handshake failure, as one that has TLS 1.3 but only other groups does, and one that has no TLS 1.3 answers with a protocol version alert or names an older version. It does not say the server has no post-quantum key exchange at all: another hybrid, or a group that a later standard names, is not offered. A check that reports on the decline has to say so.
+- *The hello is larger than an ordinary one.* The hybrid key share is 1216 bytes. Some servers and devices on the path cannot cope with a hello of that size and close the connection, which is read as a decline by closing, and is the weakest kind of decline for this offer: it may be the server's group or its inability to read a long hello, and a check must not tell the two apart.
+
+The offer is one handshake like the others, with the same rate limits, decision, record and address check, and it is on by default. An operator who does not want it leaves `group-x25519mlkem768` out of `tcp.tls_offers`.
 
 ## Name lookups
 
@@ -264,7 +273,7 @@ What comes back is read by what the door says and by nothing else. A completed h
 ```json
 {
   "tcp": {
-    "tls_offers": ["tls-1.0", "tls-1.1", "tls-1.2", "tls-1.3", "suites-rc4", "suites-3des", "suites-rsa-kex"]
+    "tls_offers": ["tls-1.0", "tls-1.1", "tls-1.2", "tls-1.3", "suites-rc4", "suites-3des", "suites-rsa-kex", "group-x25519mlkem768"]
   },
   "enum": {
     "max_hosts": 200,

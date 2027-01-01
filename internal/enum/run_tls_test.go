@@ -23,6 +23,8 @@ var chosenFor = map[string][2]uint16{
 	settings.TLSOfferRC4:    {tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_RC4_128_SHA},
 	settings.TLSOffer3DES:   {tls.VersionTLS12, tls.TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA},
 	settings.TLSOfferRSAKex: {tls.VersionTLS12, tls.TLS_RSA_WITH_AES_128_GCM_SHA256},
+
+	settings.TLSOfferX25519MLKEM768: {tls.VersionTLS13, tls.TLS_AES_128_GCM_SHA256},
 }
 
 // What a server that names a version instead says, as the real door words it: a
@@ -35,6 +37,8 @@ var namedBelow = map[string]uint16{
 	settings.TLSOfferRC4:    0x0300,
 	settings.TLSOffer3DES:   0x0300,
 	settings.TLSOfferRSAKex: 0x0300,
+
+	settings.TLSOfferX25519MLKEM768: 0x0303,
 }
 
 // byHost gives each name the answer written for the offer it is put, and a decline

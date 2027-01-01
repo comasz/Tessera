@@ -33,7 +33,7 @@ func prEveryOfferNamed(named string) []enum.OfferResult {
 }
 
 // allOfferNames is what the evidence lists for an answer given to every offer.
-const allOfferNames = "tls-1.0, tls-1.1, tls-1.2, tls-1.3, suites-rc4, suites-3des, suites-rsa-kex"
+const allOfferNames = "tls-1.0, tls-1.1, tls-1.2, tls-1.3, suites-rc4, suites-3des, suites-rsa-kex, group-x25519mlkem768"
 
 func hasTitle(out Outcome, title string) bool { return slices.Contains(titlesOf(out), title) }
 
@@ -94,7 +94,7 @@ func TestSSL30NamedByTwoAddressesIsAboutTheFirstAndListsOnlyItsOffers(t *testing
 	n := noteTitled(t, out, titleNamedSSL30)
 	want := []Fact{
 		{enum.StepTLS, "Version named", "SSL 3.0"},
-		{enum.StepTLS, "Named to offers", "tls-1.0, tls-1.2, suites-rc4, suites-3des, suites-rsa-kex"},
+		{enum.StepTLS, "Named to offers", "tls-1.0, tls-1.2, suites-rc4, suites-3des, suites-rsa-kex, group-x25519mlkem768"},
 		{enum.StepTLS, "Answered from", "192.0.2.10"},
 		{enum.StepTLS, "Checked at", "2026-12-24T10:00:00Z"},
 	}
@@ -155,8 +155,8 @@ func TestATLSVersionNamedWithNoHandshakeAtItIsSaidAndSaysWhatBecameOfTheOfferFor
 		word, offer, title string
 		above              string // what it was named to
 	}{
-		{"TLS 1.0", settings.TLSOffer10, titleNamedTLS10, "tls-1.1, tls-1.2, tls-1.3"},
-		{"TLS 1.1", settings.TLSOffer11, titleNamedTLS11, "tls-1.2, tls-1.3"},
+		{"TLS 1.0", settings.TLSOffer10, titleNamedTLS10, "tls-1.1, tls-1.2, tls-1.3, group-x25519mlkem768"},
+		{"TLS 1.1", settings.TLSOffer11, titleNamedTLS11, "tls-1.2, tls-1.3, group-x25519mlkem768"},
 	} {
 		for name, tc := range map[string]struct {
 			own  *enum.OfferResult // the answer to the offer for the version; nil when it was not put

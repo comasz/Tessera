@@ -100,7 +100,7 @@ var serverKinds = []serverKind{
 	{
 		name:    "a modern server (TLS 1.2 and 1.3, the default suites)",
 		setup:   func(*tls.Config) {},
-		accepts: map[string]bool{settings.TLSOffer12: true, settings.TLSOffer13: true},
+		accepts: map[string]bool{settings.TLSOffer12: true, settings.TLSOffer13: true, settings.TLSOfferX25519MLKEM768: true},
 	},
 	{
 		name: "a server that still takes everything",
@@ -111,6 +111,7 @@ var serverKinds = []serverKind{
 		accepts: map[string]bool{
 			settings.TLSOffer10: true, settings.TLSOffer11: true, settings.TLSOffer12: true, settings.TLSOffer13: true,
 			settings.TLSOfferRC4: true, settings.TLSOffer3DES: true, settings.TLSOfferRSAKex: true,
+			settings.TLSOfferX25519MLKEM768: true,
 		},
 	},
 	{
@@ -153,7 +154,34 @@ var serverKinds = []serverKind{
 		setup: func(c *tls.Config) {
 			c.MinVersion = tls.VersionTLS13
 		},
+		accepts: map[string]bool{settings.TLSOffer13: true, settings.TLSOfferX25519MLKEM768: true},
+	},
+	{
+		// A server that speaks TLS 1.3 but has no hybrid group: it completes a TLS 1.3
+		// handshake with a client that offers X25519, and has nothing to agree on with
+		// one that offers only the hybrid.
+		name: "a TLS 1.3 server whose only group is X25519",
+		setup: func(c *tls.Config) {
+			c.MinVersion = tls.VersionTLS13
+			c.CurvePreferences = []tls.CurveID{tls.X25519}
+		},
 		accepts: map[string]bool{settings.TLSOffer13: true},
+	},
+	{
+		name: "a TLS 1.3 server whose only group is P-256",
+		setup: func(c *tls.Config) {
+			c.MinVersion = tls.VersionTLS13
+			c.CurvePreferences = []tls.CurveID{tls.CurveP256}
+		},
+		accepts: map[string]bool{settings.TLSOffer13: true},
+	},
+	{
+		name: "a TLS 1.3 server whose only group is the hybrid",
+		setup: func(c *tls.Config) {
+			c.MinVersion = tls.VersionTLS13
+			c.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+		},
+		accepts: map[string]bool{settings.TLSOffer13: true, settings.TLSOfferX25519MLKEM768: true},
 	},
 }
 
@@ -325,8 +353,8 @@ func TestEachOfferIsOneConnectionAndOneRecordWhetherAcceptedOrNot(t *testing.T) 
 			t.Fatalf("record %d: %+v, want detail %q", i, r, wantDetail)
 		}
 	}
-	if accepted != 2 {
-		t.Fatalf("a modern server accepted %d of the offers, want 2", accepted)
+	if accepted != 3 {
+		t.Fatalf("a modern server accepted %d of the offers, want 3 (TLS 1.2, TLS 1.3 and the hybrid group)", accepted)
 	}
 	// The label other code reads the log by is the one the door writes.
 	if action := ActionOffer; action != "tls-offer" {
@@ -931,6 +959,8 @@ func TestTheWordsOfEveryOfferInTheAuditRecordAreFixed(t *testing.T) {
 		settings.TLSOfferRC4:    "TLS 1.0 to 1.2 with only the cipher suites that use RC4",
 		settings.TLSOffer3DES:   "TLS 1.0 to 1.2 with only the cipher suites that use Triple DES",
 		settings.TLSOfferRSAKex: "TLS 1.0 to 1.2 with only the cipher suites that use RSA key exchange",
+
+		settings.TLSOfferX25519MLKEM768: "TLS 1.3 alone, with X25519MLKEM768 as its only key exchange group",
 	}
 	for _, o := range offerSpecs() {
 		if o.what != want[o.name] {

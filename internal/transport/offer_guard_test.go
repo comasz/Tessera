@@ -33,11 +33,23 @@ func TestEachOfferHoldsWhatItsNameSays(t *testing.T) {
 		settings.TLSOfferRC4:    {tls.VersionTLS10, tls.VersionTLS12},
 		settings.TLSOffer3DES:   {tls.VersionTLS10, tls.VersionTLS12},
 		settings.TLSOfferRSAKex: {tls.VersionTLS10, tls.VersionTLS12},
+
+		settings.TLSOfferX25519MLKEM768: {tls.VersionTLS13, tls.VersionTLS13},
 	}
 	for _, o := range offerSpecs() {
 		w, ok := want[o.name]
 		if !ok || o.min != w.min || o.max != w.max {
 			t.Errorf("%s offers versions %#x to %#x, want %+v", o.name, o.min, o.max, w)
+		}
+		// Only the offer that asks about a key exchange group names one, and it names
+		// the hybrid of X25519 and ML-KEM-768 alone: the client holds a key share for
+		// that group only, so a server that completed the handshake used it.
+		if o.name == settings.TLSOfferX25519MLKEM768 {
+			if !slices.Equal(o.curves, []tls.CurveID{tls.X25519MLKEM768}) || len(o.suites) != 0 {
+				t.Errorf("%s offers the groups %v and the suites %#x, want the hybrid group alone and no suites", o.name, o.curves, o.suites)
+			}
+		} else if o.curves != nil {
+			t.Errorf("%s offers the groups %v, want the client's usual ones", o.name, o.curves)
 		}
 		if o.what == "" || len(o.what) > 100 || strings.ContainsAny(o.what, "\r\n\t\x00") {
 			t.Errorf("%s: the words for the audit record are %q", o.name, o.what)
@@ -185,10 +197,10 @@ func TestNothingLetsACallerChooseWhatAnOfferHolds(t *testing.T) {
 	banned := map[string]bool{
 		"ClientSessionCache": true, "KeyLogWriter": true, "Certificates": true, "GetClientCertificate": true,
 		"GetCertificate": true, "NextProtos": true, "Renegotiation": true, "VerifyConnection": true,
-		"VerifyPeerCertificate": true, "CurvePreferences": true, "SessionTicketsDisabled": true,
+		"VerifyPeerCertificate": true, "SessionTicketsDisabled": true,
 		"ClientAuth": true, "ClientCAs": true, "GetConfigForClient": true, "EncryptedClientHelloConfigList": true,
 	}
-	var suiteSets []string
+	var suiteSets, groupSets []string
 	for file, f := range parsePackage(t) {
 		ast.Inspect(f, func(n ast.Node) bool {
 			var name string
@@ -210,6 +222,11 @@ func TestNothingLetsACallerChooseWhatAnOfferHolds(t *testing.T) {
 					suiteSets = append(suiteSets, file)
 				}
 			}
+			// The key exchange groups are held the same way: a field of the
+			// configuration that only offer.go sets, and only once, from the offer.
+			if name == "CurvePreferences" {
+				groupSets = append(groupSets, file)
+			}
 			return true
 		})
 	}
@@ -217,6 +234,57 @@ func TestNothingLetsACallerChooseWhatAnOfferHolds(t *testing.T) {
 	// offer.go reads the package's lists, and assigns the config's field once.
 	if got := slices.DeleteFunc(slices.Clone(suiteSets), func(s string) bool { return s == "offer.go" }); len(got) != 0 {
 		t.Errorf("CipherSuites is used in %v, want only offer.go", got)
+	}
+	if !slices.Equal(groupSets, []string{"offer.go"}) {
+		t.Errorf("CurvePreferences is used in %v, want once, in offer.go", groupSets)
+	}
+}
+
+func TestTheGroupsOfAnOfferAreSetFromTheOfferAloneAndNamedAsConstantsOfTheTLSPackage(t *testing.T) {
+	f := parsePackage(t)["offer.go"]
+	var assigned, listed int
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.AssignStmt:
+			for i, lhs := range x.Lhs {
+				sel, ok := lhs.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "CurvePreferences" {
+					continue
+				}
+				assigned++
+				rhs, ok := x.Rhs[i].(*ast.SelectorExpr)
+				if !ok {
+					t.Errorf("CurvePreferences is set from something other than spec.curves")
+					continue
+				}
+				if id, isID := rhs.X.(*ast.Ident); !isID || id.Name != "spec" || rhs.Sel.Name != "curves" {
+					t.Errorf("CurvePreferences is set from something other than spec.curves")
+				}
+			}
+		case *ast.CompositeLit:
+			at, ok := x.Type.(*ast.ArrayType)
+			if !ok {
+				return true
+			}
+			if sel, ok := at.Elt.(*ast.SelectorExpr); !ok || sel.Sel.Name != "CurveID" {
+				return true
+			}
+			for _, el := range x.Elts {
+				c, ok := el.(*ast.SelectorExpr)
+				if !ok {
+					t.Errorf("offer.go holds a group that is not a named constant: %T", el)
+					continue
+				}
+				if id, isID := c.X.(*ast.Ident); !isID || id.Name != "tls" || c.Sel.Name != "X25519MLKEM768" {
+					t.Errorf("offer.go holds the group %s, want tls.X25519MLKEM768 alone", c.Sel.Name)
+				}
+				listed++
+			}
+		}
+		return true
+	})
+	if assigned != 1 || listed != 1 {
+		t.Errorf("offer.go sets CurvePreferences %d times and writes out %d groups, want once and one", assigned, listed)
 	}
 }
 
